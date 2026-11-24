@@ -1,0 +1,16 @@
+{
+  "name": "mr-agent",
+  "private": true,
+  "packageManager": "pnpm@10.28.0",
+  "scripts": {
+    "wa": "pnpm --filter @mr-agent/wa-connector dev",
+    "services:up": "docker compose up -d",
+    "services:down": "docker compose down",
+    "services:check": "node scripts/check-services.mjs"
+  },
+  "devDependencies": {
+    "@aws-sdk/client-s3": "^3.1176.0",
+    "pg": "^8.23.1",
+    "redis": "^6.4.0"
+  }
+}

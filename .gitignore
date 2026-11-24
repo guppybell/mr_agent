@@ -1,0 +1,6 @@
+node_modules/
+dist/
+.env
+# WhatsApp session credentials and captured test data: never commit
+apps/wa-connector/.wa-auth/
+apps/wa-connector/data/
