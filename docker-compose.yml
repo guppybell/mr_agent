@@ -8,7 +8,7 @@ services:
       POSTGRES_USER: mr_agent
       POSTGRES_PASSWORD: mr_agent_dev
       POSTGRES_DB: mr_agent
-    ports: ["5432:5432"]
+    ports: ["55432:5432"] # 5432 is often taken by another local Postgres
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./infra/postgres/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
@@ -38,7 +38,7 @@ services:
       - s3data:/data
       - ./infra/s3/s3.json:/etc/seaweedfs/s3.json:ro
     healthcheck:
-      test: ["CMD-SHELL", "wget -q -O /dev/null http://localhost:9000/status || exit 1"]
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:9000/status || exit 1"]
       interval: 5s
       timeout: 3s
       retries: 30

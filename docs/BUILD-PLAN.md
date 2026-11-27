@@ -32,7 +32,7 @@ Launch segment: real estate agents in Dubai.
 | 6 | Labels came from Chatwoot | **Our own tags** | Meta's API cannot read or write WhatsApp Business labels. |
 | 7 | Inbox and mobile app came "for free" | Building our own inbox and phone app adds several weeks (our guess: 6-10) | Our own screens are the price of our own look. |
 
-## 3. Test results (2026-11-27, unchanged)
+## 3. Test results (2026-11-27)
 
 | What | Result | Notes |
 |---|---|---|
@@ -40,16 +40,17 @@ Launch segment: real estate agents in Dubai.
 | Connector code check (TypeScript) | Pass | `tsc --noEmit` found no errors. |
 | Connector start, reach WhatsApp, show QR | Pass | The QR code printed. `/status` answers. `/send` refuses while no phone is linked. |
 | Link a phone, receive/send, labels, reconnect | **Not tested** | Needs a phone to scan the QR. |
-| Docker services (Postgres, Redis, S3) | **Blocked** | Virtualization is now on in the BIOS. Windows "Virtual Machine Platform" is still off (`wsl --install --no-distribution` as admin, then restart). |
+| Docker services (Postgres, Redis, S3) | Pass | Docker Desktop 4.100.1, engine 29.9.3. `scripts/check-services.mjs` passes: pgvector 0.8.7, pg_trgm, citext, `app_user` logs in and does not bypass row-level security, Redis read/write, S3 buckets and put/get. |
+| S3 health check | Fixed | The check calls `localhost`, which inside the container means IPv6 `::1`, but SeaweedFS listens only on IPv4. Storage works; Docker just reports it "unhealthy". The check now uses `127.0.0.1`. |
 | Docker images exist | Pass | `pgvector/pgvector:pg17`, `redis:7.4-alpine`, `chrislusf/seaweedfs:4.55` |
-| Port 5432 free | **Fail** | Another local Postgres already uses it. |
+| Port 5432 free | Fixed | Another local Postgres already uses 5432, so ours now runs on 55432. |
 
 **Connector problems (found by reading the code):**
 1. The control API has no password and no origin check, so any web page open in the browser could make it send a message.
 2. `data/events.jsonl` stores every message in plain text.
 
 **Fixes:**
-- Move Postgres to port 55432.
+- Done: Postgres moved to port 55432; S3 health check uses `127.0.0.1`.
 - Add a random token to the control API, and reject any request that carries an `Origin` header.
 - Skip groups and personal chats by default.
 - Allow-list the three install scripts.
@@ -197,7 +198,7 @@ Kept from v2:
 ## 8. Stages (one developer with AI coding tools; all numbers are our guesses, plus 2-4 weeks of buffer for Meta)
 
 **Stage 0: Unblock and spikes (weeks 1-2)**
-- Virtualization on, Docker up, Postgres on port 55432, connector fixes.
+- Connector fixes. (Docker, the port move and the S3 health-check fix are done.)
 - **Meta approvals start on day 1:** business verification, Tech Provider, app review, test number.
 - Spike A: a real UAE number goes through Coexistence signup and sends webhooks into a small backend.
 - Spike B: parse 20 real exports from UAE phones (iPhone and Android, English and Arabic). Keep the files in an encrypted folder outside git, and delete them when Stage 0 ends.
@@ -309,7 +310,7 @@ Kept from v2:
 - Portal email formats.
 
 ## 12. Next steps
-1. **You:** switch on Windows "Virtual Machine Platform" (virtualization is already on). About 5 minutes and a restart. Then we run the Docker tests.
+1. Done 2026-11-27: Docker works and all local services pass their checks.
 2. **You:** start Meta business verification (Meta Business Settings > Security Centre > Start verification).
 3. **You:** collect 20 real exported chats from friendly agents, with their clients' permission (iPhone and Android, English and Arabic). Send them to us through an encrypted share, not by email.
 4. **You:** answer decisions 2-7 (decision 1 is settled: Web mode at launch).

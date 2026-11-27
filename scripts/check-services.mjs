@@ -6,7 +6,7 @@ import { S3Client, CreateBucketCommand, PutObjectCommand, GetObjectCommand } fro
 
 const ok = (m) => console.log('  ok  ' + m);
 
-const db = new pg.Client({ connectionString: process.env.DATABASE_URL ?? 'postgres://mr_agent:mr_agent_dev@localhost:5432/mr_agent' });
+const db = new pg.Client({ connectionString: process.env.DATABASE_URL ?? 'postgres://mr_agent:mr_agent_dev@localhost:55432/mr_agent' });
 await db.connect();
 const ext = await db.query(`select extname, extversion from pg_extension where extname in ('vector','pg_trgm','citext') order by 1`);
 ok('postgres extensions: ' + ext.rows.map((r) => `${r.extname} ${r.extversion}`).join(', '));
