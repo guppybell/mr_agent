@@ -1,4 +1,4 @@
-# AI Sales Assistant: Build Plan v3
+# Mr. Agent: Build Plan v3
 
 Source: `AI-Sales-Assistant-Detailed.xmind` (sheets 01-16). v1 is in git history (commit `bf344cd`). v2 was the Chatwoot plan, and this file replaces it.
 
@@ -11,6 +11,22 @@ Source: `AI-Sales-Assistant-Detailed.xmind` (sheets 01-16). v1 is in git history
 - All of this depends on Coexistence working on UAE numbers. Stage 0 tests that first.
 
 Nothing new is built yet. This is a plan. Time estimates are our own guesses.
+
+## 0. Current priority: backend first (decided 2026-11-28)
+
+**Backend only. The screen stays plain and unstyled** (a bare list, thread and draft box, just enough to test). No design work until the engine is solid. Section 7 (Our own UI) is on hold except that bare test screen.
+
+"Done" for the engine means two things, each measured by tests:
+1. **It works reliably.** No missed, duplicated or out-of-order messages. Survives restarts and disconnects. A message reaches our system in under 5 seconds. Measured by a 7-day test on a spare number, plus restart and disconnect tests.
+2. **It replies fluently.** Drafts read naturally in English and Gulf Arabic, in the agent's own voice, with no wrong prices or facts, within seconds. Measured by the test set of 200-500 scripted chats (Stage 3), scored on fluency, correct language, correct facts and speed.
+
+Build order for the backend:
+1. Connector safety fixes (control password, skip groups and personal chats by default).
+2. Make the WhatsApp Web connection solid on a spare number: message store, media to S3, reconnect watchdog, re-link instead of quitting. This is the fastest way to a working loop while Meta approvals are pending.
+3. Message pipeline: intake, privacy gate, database tables, per-chat queue, duplicate checks.
+4. Brain, first version: drafts from chat history and the listings library, in the agent's style, with the test set from day one.
+5. Chat-export import (style learning).
+6. Official mode (Cloud API + Coexistence) once Meta approves, behind the same inbox adapter.
 
 ## 1. What we are building (unchanged)
 A personal AI sales assistant on a sales agent's own WhatsApp number.
