@@ -1,378 +1,925 @@
-# Mr. Agent: Build Plan v3
+# Mr. Agent: Build Plan v4
 
-Source: `AI-Sales-Assistant-Detailed.xmind` (sheets 01-16). v1 is in git history (commit `bf344cd`). v2 was the Chatwoot plan, and this file replaces it.
+**Launch channel: WhatsApp Web (linked device). Meta Cloud API added later. Plain black-and-white screens. Backend first.**
 
-**v3 in one line:** our own app becomes the screen the agent works in. WhatsApp keeps running underneath, on the agent's own phone and number. Old chats come in when the agent uploads WhatsApp's "Export chat" file. Chatwoot is dropped.
+Written 2026-11-28. This file replaces plan v3; v1-v3 are in git history (`bf344cd`, `f965c2d`, `a903b38`). Every factual claim in this plan comes from one of 20 research notes in [`docs/research/`](research/). Cline workers (DeepSeek and GLM through the cline-worker kit) wrote those notes and checked them for sources. Each claim in the notes is marked **VERIFIED** (read in a named source) or **UNVERIFIED** (inference, memory, or a number nobody publishes). This plan keeps the same honesty: where we are guessing, it says so. Four worker fact-checkers then checked this plan against the notes. They confirmed 238 claims and raised about 70 issues, and the high and medium ones are fixed in this version. Their reports are in [`docs/research/reviews/`](research/reviews/).
 
-**The honest catch:**
-- No option gives us a full copy of the agent's WhatsApp, personal chats and groups included, while also staying inside WhatsApp's rules.
-- The default option stays inside the rules. It means **group chats will not appear live in our app**. Exports can bring in read-only group history.
-- The risky option, a WhatsApp Web session, **ships at launch as an opt-in mode** (decision 1, decided 2026-11-27). It shows groups and labels live, but it breaks WhatsApp's terms and can get the agent's number banned.
-- All of this depends on Coexistence working on UAE numbers. Stage 0 tests that first.
+Nothing in this plan is built yet, except the items listed in section 2.
 
-Nothing new is built yet. This is a plan. Time estimates are our own guesses.
+---
 
-## 0. Current priority: backend first (decided 2026-11-28)
+## How to read this document
 
-**Backend only. The screen stays plain and unstyled** (a bare list, thread and draft box, just enough to test). No design work until the engine is solid. Section 7 (Our own UI) is on hold except that bare test screen.
+- **Sections 1-3** are the short version: what we are building, what is decided, and the big picture.
+- **Section 4** is the heart: how the WhatsApp Web connection works and how we make it reliable and safe.
+- **Sections 5-7** cover the Meta Cloud API, the agent's phone, and the plain screens.
+- **Sections 8-11** cover the backend, the AI "brain", chat-export import, and security.
+- **Sections 12-13** cover law and testing.
+- **Section 14** is the build order, and how Cline workers do the building.
+- **Sections 15-16** list every limitation and risk, and every strength.
+- **Sections 17-18** are open questions and the next steps.
+- **Appendix A** is a glossary of every technical term. **Appendix B** maps each section to its research note.
 
-"Done" for the engine means two things, each measured by tests:
-1. **It works reliably.** No missed, duplicated or out-of-order messages. Survives restarts and disconnects. A message reaches our system in under 5 seconds. Measured by a 7-day test on a spare number, plus restart and disconnect tests.
-2. **It replies fluently.** Drafts read naturally in English and Gulf Arabic, in the agent's own voice, with no wrong prices or facts, within seconds. Measured by the test set of 200-500 scripted chats (Stage 3), scored on fluency, correct language, correct facts and speed.
+A few terms used everywhere (full glossary in Appendix A):
+- **Linked device:** a second screen logged into the same WhatsApp account, the way WhatsApp Web on a laptop works. Mr. Agent is one of these.
+- **Baileys:** the open-source library we use to act as a linked device. Version 7.0.0-rc14 is installed in this project.
+- **Session:** one live linked-device login for one agent's number.
+- **Inbox adapter:** one doorway in our code that turns every WhatsApp event, from any channel, into the same internal message shape.
 
-Build order for the backend:
-1. Connector safety fixes (control password, skip groups and personal chats by default).
-2. Make the WhatsApp Web connection solid on a spare number: message store, media to S3, reconnect watchdog, re-link instead of quitting. This is the fastest way to a working loop while Meta approvals are pending.
-3. Message pipeline: intake, privacy gate, database tables, per-chat queue, duplicate checks.
-4. Brain, first version: drafts from chat history and the listings library, in the agent's style, with the test set from day one.
-5. Chat-export import (style learning).
-6. Official mode (Cloud API + Coexistence) once Meta approves, behind the same inbox adapter.
+---
 
-## 1. What we are building (unchanged)
-A personal AI sales assistant on a sales agent's own WhatsApp number.
-- It replies in seconds using the agent's library.
-- It qualifies and tags leads, books viewings and remembers every contact.
-- Decisions about money and commitments go back to the human.
+## 1. What we are building (one page)
 
-Launch segment: real estate agents in Dubai.
+Mr. Agent is a personal AI sales assistant for Dubai real-estate agents. It sits invisibly on top of the agent's own WhatsApp number:
 
-## 2. What changed since v2, and why
+1. The agent links Mr. Agent to their WhatsApp once, by typing an 8-digit code on their phone (or scanning a QR code).
+2. From then on, every message (one-to-one chats and the groups the agent chooses) should reach our system within seconds. A watchdog raises an alarm if a connected session goes quiet, because a known Baileys fault can stop delivery silently (section 4.12).
+3. Our AI drafts a reply in the agent's own voice, using the agent's listings library and the chat so far.
+4. The agent sees the draft on our screen (laptop or phone) and taps **Send**, **Edit** or **Discard**.
+5. The reply goes out from the agent's own number. The client sees a normal WhatsApp message from the agent.
+6. WhatsApp keeps working on the agent's phone exactly as before. Messages the agent types on the phone also appear in Mr. Agent.
 
-| # | v2 | v3 | Why |
-|---|---|---|---|
-| 1 | Chatwoot's inbox, web screens and mobile app | **Our own UI** (web app first, phone app later) on our own database | You want "a layer above WhatsApp" with our own look. Chatwoot's main value was its screens. |
-| 2 | Meta's one-time history sync (up to about 6 months, within 24 hours of signup) | **Chat-export upload is the main history source.** Meta's sync is kept as a bonus. | The sync is easy to miss and skips groups and older chats. Exports cover both. |
-| 3 | Cloud API + Coexistence through Chatwoot | **Cloud API + Coexistence straight into our backend** | Same official channel, minus the middleman. "Coexistence" means the agent keeps using the WhatsApp Business app while our system is connected to the same number. |
-| 4 | WhatsApp Web connector (Baileys) for research only | **Opt-in mode at launch** under strict conditions (section 4). Decision 1 answered yes. | Some agents use personal WhatsApp or rely on labels. It breaks WhatsApp's terms. |
-| 5 | Evolution API as the fallback tool, "Apache-2.0" | Evolution has **extra licence conditions** (keep their logo, notify them of use). Newer versions reportedly need activation against their server. Prefer **WAHA** or our own Baileys code. | Found in this research round. |
-| 6 | Labels came from Chatwoot | **Our own tags** | Meta's API cannot read or write WhatsApp Business labels. |
-| 7 | Inbox and mobile app came "for free" | Building our own inbox and phone app adds several weeks (our guess: 6-10) | Our own screens are the price of our own look. |
+**Why WhatsApp Web, not the official Meta API, at launch:** groups. Dubai agents live in property-sharing groups of hundreds of people. Meta's official API cannot read or post in the agent's existing groups. Its Groups API only creates new invite-only groups of at most 8 people, and it is not available at all for numbers that keep the WhatsApp Business app (VERIFIED, r02, r09). A linked device sees everything the agent's WhatsApp sees, groups included (VERIFIED, r02).
 
-## 3. Test results (2026-11-27)
+**The price of that choice:** WhatsApp's terms forbid unofficial clients and automated messaging (VERIFIED, r08, r18). WhatsApp's own help centre says an account may be temporarily or permanently banned if it is linked to an unofficial WhatsApp app or website (VERIFIED, r07). No setting removes this risk; good practice only lowers it. The risk falls first on the agent's own number. The agent's signed acknowledgement does not make this allowed; it only proves the agent was told. This plan treats ban prevention as a core feature (section 4.13), not an afterthought.
 
-| What | Result | Notes |
+**Who it is for at launch:** individual agents and small brokerages in Dubai, English and Gulf Arabic.
+
+**Human approval on every send.** This is the product rule that makes everything else defensible: the anti-ban control, the spam filter, the answer on automated decisions, and the "qualified person" review step that Anthropic's usage policy expects (r08, r16, r18). That it fully satisfies the law is our reading, not confirmed (UNVERIFIED, r18).
+
+---
+
+## 2. Where we are today
+
+| Item | State | Evidence |
 |---|---|---|
-| Packages install | Pass | `pnpm install` worked. Install scripts for baileys, esbuild and protobufjs were skipped, and the connector still ran. |
-| Connector code check (TypeScript) | Pass | `tsc --noEmit` found no errors. |
-| Connector start, reach WhatsApp, show QR | Pass | The QR code printed. `/status` answers. `/send` refuses while no phone is linked. |
-| Link a phone, receive/send, labels, reconnect | **Not tested** | Needs a phone to scan the QR. |
-| Docker services (Postgres, Redis, S3) | Pass | Docker Desktop 4.100.1, engine 29.9.3. `scripts/check-services.mjs` passes: pgvector 0.8.7, pg_trgm, citext, `app_user` logs in and does not bypass row-level security, Redis read/write, S3 buckets and put/get. |
-| S3 health check | Fixed | The check calls `localhost`, which inside the container means IPv6 `::1`, but SeaweedFS listens only on IPv4. Storage works; Docker just reports it "unhealthy". The check now uses `127.0.0.1`. |
-| Docker images exist | Pass | `pgvector/pgvector:pg17`, `redis:7.4-alpine`, `chrislusf/seaweedfs:4.55` |
-| Port 5432 free | Fixed | Another local Postgres already uses 5432, so ours now runs on 55432. |
+| Local services: Postgres 17 + pgvector, Redis, S3 storage (SeaweedFS) in Docker | **Working.** All checks pass. | `pnpm services:check`, 2026-11-27 |
+| Postgres port moved to 55432, S3 health check fixed | **Done**, committed | commit `b5cefd2` |
+| WhatsApp Web prototype (`apps/wa-connector`) | **Prototype.** Reaches WhatsApp and shows a QR code. Linking a phone is not tested yet. | r19 |
+| Prototype security | **Unsafe.** Its control panel has no password, so a web page could make it send messages. It also logs message text in plain files. Do not link a real number to it. | r19 |
+| Research for this plan | **Done.** 20 notes, 49 worker runs including backups and repairs, $1.04 of model cost (from the cline-worker kit's own usage log, 2026-11-28), plus 4 worker fact-check reviews of this plan | `docs/research/`, `docs/research/reviews/` |
+| Everything else in this plan | **Not built** | |
 
-**Connector problems (found by reading the code):**
-1. The control API has no password and no origin check, so any web page open in the browser could make it send a message.
-2. `data/events.jsonl` stores every message in plain text.
+The prototype covers about 5 of the roughly 22 capabilities a production connector needs. A production connector for 100-300 agents is about 10-14 developer-weeks of work for one person, which is larger than plan v3 assumed (our guess, UNVERIFIED, r19). It is a proof that linking works, not a starting point.
 
-**Fixes:**
-- Done: Postgres moved to port 55432; S3 health check uses `127.0.0.1`.
-- Add a random token to the control API, and reject any request that carries an `Origin` header.
-- Skip groups and personal chats by default.
-- Allow-list the three install scripts.
+---
 
-**Also missing before the spike could become the WhatsApp Web mode:**
-- No history sync, chat list or contacts.
-- No message store, which Baileys needs to retry messages.
-- No media download.
-- No read receipts.
-- No watchdog for a session that looks connected but has stopped receiving messages.
-- Logging out quits the program instead of offering to re-link.
-- Only one session, with auth files stored unencrypted.
+## 3. Decisions
 
-Our guess: 6-10 developer-weeks, or much less with WAHA.
+### 3.1 Decided by you
 
-## 4. Channel strategy
+| # | Decision | Date |
+|---|---|---|
+| D1 | Launch on WhatsApp Web (linked device) only, because only it reaches groups | 2026-11-28 |
+| D2 | Meta Cloud API comes later, as a second channel behind the same inbox adapter | 2026-11-28 |
+| D3 | Backend first. Screens are plain black-and-white for now; design comes later | 2026-11-28 |
+| D4 | Product name is **Mr. Agent** | 2026-11-28 |
+| D5 | Cline workers do research and building; Claude plans, writes contracts and tests, and verifies | 2026-11-28 |
+| D6 | Agents upload WhatsApp "Export chat" files to bring in older history | 2026-11-27 |
 
-**Primary: Meta Cloud API + Coexistence, shown only in our UI.** Meta sends events to our backend as "webhooks", automatic messages to our server:
-- client messages
-- echoes of what the agent typed on the phone
-- history
-- contact updates
+### 3.2 Recommended (this plan assumes them unless you say otherwise)
 
-We check Meta's signature on every webhook and ignore any that fail. The agent can reply from the phone or from our app, and both appear in one thread.
+| # | Recommendation | Why | Source |
+|---|---|---|---|
+| R1 | **Human approval on every send**, no autopilot at launch | Lowest ban risk, legal cover, AI safety | r08, r16, r18 |
+| R2 | **Reply-only**: we only send in chats where the client wrote in the last 30 days. Cold outreach is refused in code. | Cold messages are the main ban trigger | r08 |
+| R3 | **Baileys in our own TypeScript service** as the engine, with a seam so we can switch to WAHA (GOWS engine) or whatsmeow | Typed, in-process, no extra network hop; fallback exists | r05, r06 |
+| R4 | **Linking by 8-digit pairing code** by default, QR as fallback | Easier on a phone | r01, r06 |
+| R5 | **Groups on, but per-group opt-in.** The agent ticks which groups Mr. Agent watches. The AI never sends in a group without approval. | Groups are the reason for Web mode; group members never agreed to our product (legal) | r02, r18 |
+| R6 | **Postgres is the system of record** for messages, with a per-chat sequence number. Redis is only for speed. | Never lose, duplicate or reorder a message | r03, r11 |
+| R7 | **Fastify 5 + Socket.IO 4** for the API and live updates | Fast, simple, reconnection built in | r17 |
+| R8 | **Claude Sonnet 5.5 for drafts**, Haiku 5.5 for quick classification, Opus 5.5 for hard Arabic drafts | Speed, Arabic quality, cost | r16 |
+| R9 | **Phone app = installable web app (PWA) at launch**; native Expo app later | No app-store wait; iOS push works from iOS 16.4 | r14 |
+| R10 | **Everything hosted in AWS UAE (me-central-1)** | Data stays in the country; lower latency | r13, r18 |
+| R11 | **One send channel per number.** A number is in Web mode or official mode, never both sending | Coexistence unlinks our device; double-send risk | r10 |
+| R12 | **Private-by-default history quarantine**: history from linking is held, unprocessed, until the agent marks private chats | WhatsApp sends history the moment we link | r04, r18 |
 
-**What we accept.** Sources: Meta's Coexistence doc and vendor docs, unless noted.
-- The agent must use the **WhatsApp Business app**, version 2.24.17 or later. Onboarding checks the app type and guides a switch.
-- **No groups and no labels through the API.** Disappearing messages, view-once messages, live location and broadcast lists are switched off.
-- Signup **unlinks the agent's other linked devices once**. WhatsApp for Windows is not supported, so messages typed there will not reach us.
-- The agent's phone must come online regularly. After about 14 days offline the link stops. Our app warns the agent at 10 days.
-- Messages sent from the phone app are free. From our app, a reply is free inside the **24-hour window**, which opens when the client writes (source: Meta's send-messages doc). Outside the window, only paid, pre-approved templates can be sent. A countdown chip shows on each chat.
-- 20 messages per second per number.
-- **UAE eligibility: UNVERIFIED.** No source lists the UAE as unsupported, and vendors claim global rollout in 2026. Stage 0 must prove it on a real UAE number.
+### 3.3 Open (yours to decide; section 17 has the full list)
 
-Ban risk: low, as long as we follow Meta's policy and quality rules.
+- Send limits per number (we propose 25 per hour and 200 per day through Mr. Agent).
+- How much history to keep (we propose 12 months for one-to-one chats, 3 months for groups).
+- Whether to mark messages as read automatically (we propose: only when the agent opens the chat or replies).
+- Pricing, including proxy and AI costs per agent.
 
-**Second mode, at launch (decision 1): opt-in WhatsApp Web "linked device".** Our software logs in the way WhatsApp Web does, using WAHA or our Baileys spike. It works with personal WhatsApp and the Business app. It gives live groups (read-only for the AI) and two-way label sync. Conditions:
-1. Written acknowledgment of ban risk from the agent, shown again before linking.
-2. Replies only, never cold outreach.
-3. One stable UAE internet address (IP) per number.
-4. Volume caps, plus human-like timing on every send.
-5. Never the default; the agent picks it on purpose.
-6. Never used to read or answer chats where the client switched on Advanced Chat Privacy, or that the agent marked as off-limits.
-7. **One mode per number.** A number is either official (Coexistence) or WhatsApp Web, never both, so a ban or unlink in one cannot break the other.
-8. **Kill switch.** We can switch Web mode off for one number or for everyone at once, and drop back to "view and draft only".
-9. Kept apart from our official Meta app: its own service and servers, and no shared Meta credentials. This may lower the risk to our Tech Provider standing (UNVERIFIED).
+---
 
-Risk: high. It breaks WhatsApp's terms ("automated means", reverse engineering, auto-messaging). WhatsApp says it bans accounts using automated detection, and it is the agent's own number that gets banned. It might also put our Meta Tech Provider standing at risk (UNVERIFIED). Stage 0 asks a lawyer about this before any agent uses Web mode.
+## 4. The WhatsApp Web connection (the heart of the product)
 
-**History, either way:** chat-export uploads. Both channels plug into one "inbox adapter", a single boundary in our code, so the rest of the product never needs to know where a message came from.
+### 4.1 How it works, in plain words
 
-## 5. Architecture v3
+**Main point:** Mr. Agent logs into the agent's WhatsApp the same way WhatsApp Web does on a laptop, keeps that login open on our servers 24 hours a day, and copies every message into our database.
 
-```
-Agent's phone (WhatsApp Business app)          Agent's exported chats (.zip/.txt)
-        │ Coexistence                                   │ share sheet / drag-drop
-        ▼                                               ▼
-Meta Cloud API ──signed webhooks──┐            Import service
-WA Web session (opt-in mode) ─────┤ inbox      parse · clean · match · flag gaps · mask
-  (WAHA/Baileys, separate servers)│ adapter            │
-Email (portal leads) ─────────────┘                    │
-        ▼                                               ▼
-           Our Postgres (messages with a `source`, contacts, tags, drafts)
-           + Redis + S3, AWS me-central-1 (UAE); tokens encrypted
-        ▲            │                         │
-        │            ▼                         ▼
-   send API     Brain service (TypeScript)   Live gateway (WebSocket on Redis;
-                privacy gate · queue ·        "catch up since X" on reconnect)
-                drafts · library · voice ·              │
-                lead scoring · booking ·                ▼
-                action registry · evals       Our web app (Next.js, with login) · phone app (Expo, later)
-```
+**Everyday comparison:** a trusted assistant with a duplicate key to the agent's office mailbox. The assistant can read every letter as it arrives, file it, and post replies the agent has signed. The agent still has their own key and can use the mailbox as normal. The building manager (WhatsApp) does not officially allow duplicate keys, and can change the locks.
 
-Kept from v2:
-- **Privacy gate first.** An "AI Off" or "Private" tag is checked before a message is stored, logged or queued. Chats marked "Advanced Chat Privacy" count as AI Off.
-- **Human always wins.** When the agent replies from anywhere, the AI drops its draft for that chat.
-- **Action registry.** Each action is defined once and reused by buttons, commands and mobile.
+**What really happens:**
+- WhatsApp supports up to **4 linked devices** per account besides the phone (VERIFIED, r07). Each linked device has its own encryption keys, and every message is encrypted separately for each device, so our session receives its own copy (VERIFIED, r07).
+- Baileys speaks the WhatsApp Web protocol over a WebSocket, with no browser (VERIFIED, r01). It hands us events: new messages, delivery and read receipts, group changes, contact changes, label changes, history batches and connection changes (VERIFIED, r01: 30+ event types).
+- To send, we call one function, `sendMessage`, with the chat and the content. The message goes out from the agent's number and appears on all the agent's devices (VERIFIED, r01).
+- Baileys stores nothing itself. We must store the login keys, the messages and the group details (VERIFIED, r01, r03).
 
-**Repo layout:** `apps/brain`, `apps/dashboard` (now the main web app), `apps/mobile` (new, Expo), `apps/import` (new), `apps/wa-connector` (Web mode), `packages/shared`, `packages/db`, `docs/`. `infra/chatwoot` is removed.
+**Where the comparison breaks:** a duplicate key is passive. Our session is an active login that WhatsApp can detect, throttle or ban. It also needs the agent's phone to come online at least every 14 days (VERIFIED, r07).
 
-## 6. Chat-export import
+### 4.2 Linking an agent (onboarding)
 
-**What an export is:** a ZIP containing a text file. It is not a backup, and WhatsApp cannot re-import it. Mobile can include recent media. The desktop/web export has no media.
+Step by step, as the agent experiences it:
 
-**Limits:**
-- **It is a snapshot, not a sync.** The agent uploads again to add more.
-- No message IDs, reply links, read receipts, labels or time zone. Times are often to the minute only.
-- Names are what the agent's phone showed. The client's number is usually missing (UNVERIFIED).
-- Only recent media is included. View-once and disappearing messages are left out.
-- Line formats vary with phone language and region (partly UNVERIFIED).
-- **Advanced Chat Privacy** lets either person block exports **and AI use** of the chat. Such chats will not export, and the AI must leave them alone.
+1. **Before linking, we explain three things on screen** (r07):
+   - a new device named "Mr. Agent" will appear in their WhatsApp under Settings > Linked devices;
+   - it uses one of their 4 device slots. We cannot read the slot list ourselves, so the agent counts by hand, and if they already have 4 devices they log one out first. We believe WhatsApp Web and the desktop apps use these slots (UNVERIFIED, r07);
+   - the risk: WhatsApp calls this an unofficial client and can restrict or ban numbers that use one. The official channel (section 5) is the safe path, but it cannot see groups. The agent ticks an informed-consent box (r08).
+   - Before linking, the agent completes their WhatsApp profile (photo, name, about), as part of the warm-up (r08).
+2. **The agent enters their number.** We strip spaces, `+` and dashes. Baileys needs digits with the country code, such as `9715XXXXXXXX` (VERIFIED, r01).
+3. **We show an 8-digit pairing code.** The agent opens WhatsApp > Linked devices > Link a device > "Link with phone number instead" and types the code (VERIFIED, r01). A QR code is the fallback for agents at a laptop. We request the code only after the socket's first `connection.update` (it may not be ready before that), and only once per linking attempt, never again on each reconnect (VERIFIED, r01; r19).
+4. **WhatsApp asks the agent to confirm** (notification, fingerprint or PIN), then forces one reconnect. This is normal: Baileys reports code 515, "restart required", and we reconnect immediately and reset nothing (VERIFIED, r01, r03).
+5. **History arrives in batches** over the next minutes. It goes into a **quarantine** area, encrypted and not shown to the AI (section 4.5).
+6. **The privacy picker:** the agent sees their chat list and marks chats as **Private** (never stored, AI never sees them) or **AI Off** (stored for the inbox, AI never drafts). They also tick which **groups** Mr. Agent should watch. Then quarantine is released: private chats are deleted from quarantine, everything else is filed.
+7. **Warm-up week** (section 4.13): for the first 7 days Mr. Agent drafts but sends nothing automatically, and the agent keeps chatting normally.
 
-**Pipeline:**
-1. **Upload.** Use the share sheet (once the phone app exists) or drag-and-drop in the web app. Accept `.zip` or `.txt` up to about 200 MB. Unzip in a sandbox with a size cap, so a crafted file cannot fill our disk.
-2. **Clean.** Strip hidden characters. Convert Arabic digits **only in the date/time at the start of each line, never in the message text**. Detect the format. If the date order is ambiguous, show three sample lines and ask the agent.
-3. **Parse.** Use `whatsapp-chat-parser` (MIT, v4.0.2) behind our cleaning step. Join multi-line messages. Tag system, deleted, edited and media lines.
-4. **Match.** The agent picks the contact from our live chat list, pre-filled from the file name. The agent confirms who is "me" and who is the client. We never trust names alone. If the contact is Private or AI Off, stop here and store nothing.
-5. **Preview and check for duplicates.**
-   - The overlap with live messages is matched like this: same chat, same side, same cleaned text, within ±90 seconds. Times are converted using the agent's time zone (default Dubai, UTC+4, no daylight saving).
-   - The live copy wins. Imported rows are marked `source=export, precision=minute`.
-   - If messages are in the export but missing from the live record, **show them as a gap for the agent to accept**. Never drop them silently.
-   - The agent sees "X new, Y duplicates, Z gaps" and confirms.
-6. **Mask, then learn.**
-   - Hide phone numbers, emails, Emirates ID, passport and IBAN before anything reaches the AI.
-   - Learn style **only from the agent's own messages**, for **this agent** only. The client's messages are used as context, never as style.
-   - Transcribe voice notes only if they were included and the agent opted in.
-7. **Clean up.**
-   - Delete the raw file once the agent confirms, and at most 72 hours after upload.
-   - Keep a parse report without message text.
-   - Write an audit-log entry. Allow re-upload and deletion per contact.
+**Design details:**
+- **Device name:** every agent's linked device uses the same readable name, using the `Browsers.macOS('Mr. Agent')` style of browser setting. Support can then recognise it in a screenshot, and a desktop identity also receives more history than a mobile one (VERIFIED, r01, r07). Exactly how WhatsApp displays the name is UNVERIFIED and is a Stage 0 test.
+- **Two WhatsApp inactivity rules** (both VERIFIED, r07): (a) the agent's **phone** must open WhatsApp at least once every 14 days, or linked devices get disconnected; (b) a **linked device** that is inactive for 30 days is disconnected. What WhatsApp counts as "inactive" is UNVERIFIED. We hope staying connected keeps us inside rule (b), but that is also UNVERIFIED.
+- **Reminders:** we cannot see when the phone opens WhatsApp. So the day-10 and day-13 reminders count from the last time we saw the phone act (a message typed on the phone reaching us as an echo, or the agent's own presence where visible). They are a backup only. The real signal is the disconnect itself (code 401, section 4.11), which triggers an immediate "Reconnect WhatsApp" alert.
+- **Re-check quarterly:** device limits and the 14- and 30-day rules are WhatsApp product decisions that can change; we re-read the help-centre pages every quarter (r07).
 
-**Build the style-learning part first.** It does not need live data, so it runs in parallel while we wait on Meta (Stage 1b). Matching against live messages comes after Stage 1.
+### 4.3 The connector service: how sessions run on our servers
 
-## 7. Our own UI
+**Main point:** each agent's WhatsApp login runs inside a small, supervised worker on our servers. A lock guarantees that exactly one worker owns each login at any moment.
 
-**Web (Next.js):**
-- shadcn/ui chat components (MIT, June 2026). The code is copied into our repo, so we own it.
-- TanStack Virtual for long threads. It only draws the messages on screen, so threads stay fast. Its MIT licence is still to be checked.
-- Tailwind start/end classes plus `dir="auto"` on each bubble, so Arabic displays correctly.
-- assistant-ui only for an "Ask Mr Agent" side panel.
-- Login for agents, and every page shows only that agent's data.
+**Everyday comparison:** a switchboard room. Each agent's line has one operator chair. A sign-in sheet at the door (the lock) means only one operator can sit in a chair. If an operator faints, the supervisor notices and puts a new operator in that chair.
 
-**Phone (Expo, later):**
-- FlashList v2 or gifted-chat for the message list.
-- expo-sqlite + Drizzle as an offline copy on the phone.
-- Expo push notifications.
+**What really happens:**
+- **Session host processes.** A Node.js process hosts one or more sessions. For beta we run **one session per process**, which is the simplest crash isolation: a bug in one agent's session cannot take down another (r01, r19). Once we have measured real memory use, we may pack about 10-20 sessions per process (r13). Memory per session is not published anywhere. The only figure is a planning guess of 50-150 MB per session (UNVERIFIED, r06). We measure it in Stage 0 by logging memory per session for 24 hours.
+- **Supervisor.** A separate small service keeps the list of sessions, starts and stops hosts, and exposes health. Session hosts have **no public port**. They only talk to Postgres, Redis, S3 and WhatsApp (r19).
+- **Single-owner lock.** Before opening a session, the host takes a Redis lease: key `wa:lock:<session_id>`, set only if absent, expiring after 60 seconds, renewed every 10-30 seconds. If a renewal fails, the host closes the socket. Two hosts holding one session makes WhatsApp kick one off with code 440 ("connection replaced") (VERIFIED, r03, r13). Seeing two owners in the log is treated as a severe bug.
+- **Clean replacement.** Before reconnecting, the old socket is closed with `sock.end()` and its listeners removed. The prototype forgets this, which leaks memory on every reconnect (VERIFIED, r03).
+- **Daily recycle.** Each socket is rebuilt once a day at a quiet hour, keeping the same login. This bounds the known per-socket memory leak in Baileys rc14 (issue #2806, VERIFIED, r03) and the in-memory caches that grow on long-lived sockets (r03, r19).
+- **Version pinning.** We pin Baileys to an exact version and the WhatsApp Web version it ships with. We do not fetch the latest WhatsApp version on every connect, because newer versions can break the bundled message formats (VERIFIED, r01, r03). Upgrades are deliberate and re-run the 24-hour soak test (section 13).
 
-**Avoid:**
-- Chatwoot.
-- Twenty CRM (AGPL licence).
-- `@virtuoso.dev/message-list` (paid licence).
-- Stream or Sendbird (they keep messages on their own servers).
-- chatscope (little recent activity).
+**Socket settings we use** (all option names VERIFIED in Baileys' type files, r01, r03):
 
-**Live updates:** our own WebSocket gateway on the Redis we already run. A WebSocket is a connection that stays open, so new messages appear instantly. When a device reconnects, it asks "what changed since X", so nothing is lost.
+| Setting | Value | Why |
+|---|---|---|
+| `auth` | Our encrypted Postgres store (4.4) | The file store is not for production |
+| `getMessage` | Looks up the original message in Postgres | Without it, WhatsApp's resend system fails and clients see "this message can take a while" |
+| `msgRetryCounterCache` | Redis | Retry counts survive restarts |
+| `maxMsgRetryCount` | 5 | Stops retry storms |
+| `retryRequestDelayMs` | 250 | Documented default |
+| `cachedGroupMetadata` | Redis cache, 5-minute expiry, refreshed on group events | Avoids re-fetching the member list on every group send, which the Baileys docs name as a cause of rate limiting and bans. Cost: up to 5 minutes stale, so a just-removed member may still receive a message and a just-added one may miss the first (UNVERIFIED, r02) |
+| `userDevicesCache` | Redis | Fewer device-list lookups per group send |
+| `markOnlineOnConnect` | `false`, plus an `unavailable` presence sent periodically | Showing "online" stops the agent's phone getting notifications; presence expires after about 10 seconds (VERIFIED, r01) |
+| `syncFullHistory` | `true` at first link only (4.5) | Asks the phone for full history: groups and voice learning need it, and it only comes once |
+| `shouldSyncHistoryMessage` | Override to **accept** full-history chunks (and decide which other chunk types to keep) | Required: by default Baileys **skips** full-history chunks even when `syncFullHistory` is `true` (VERIFIED, r04) |
+| `shouldIgnoreJid` | Status broadcast and newsletters only. **Never** used for the agent's Private chats | Ignored chats are never decrypted and can never be recovered; the Private filter runs in our own code before any insert (r04) |
+| `emitOwnEvents` | `true` | Our own sends are stored through the same path |
+| `enableAutoSessionRecreation` | `true` | Repairs broken encryption sessions automatically |
+| `keepAliveIntervalMs` / `connectTimeoutMs` / `defaultQueryTimeoutMs` | 30,000 / 20,000 / 60,000 | Documented defaults, set explicitly |
+| `browser` | Desktop identity named "Mr. Agent" | Readable device name; more history |
+| `agent` and `fetchAgent` | This session's own proxy (4.14); refuse to connect if the proxy cannot be built | Stable address per number; a silent direct connection would leak the datacenter address (r13) |
+| `version` | Pinned | Avoid surprise breakage |
 
-**Product cues:**
-- The AI draft is a dashed "ghost" bubble above the message box. It has Send / Edit / Discard buttons and a "why" tip showing which library facts it used.
-- Each message has a source badge: Imported, Live, Sent from phone, AI-drafted.
-- The 24-hour chip shows on Cloud API chats only.
-- Group history from exports is read-only, labelled "History only". In Web mode, groups are live but the AI never drafts in them.
-- Our own tags replace WhatsApp labels in official mode. In Web mode, tags and WhatsApp labels sync both ways.
-- Each chat shows its mode (Official or Web). Web-mode numbers show a health light: connected, reconnecting or unlinked.
+**Event handling.** All storage writes go through `sock.ev.process(...)`, which delivers every event from one "tick" together. A history batch and its chat updates then land in one database transaction (VERIFIED, r01, r03).
 
-## 8. Stages (one developer with AI coding tools; all numbers are our guesses, plus 2-4 weeks of buffer for Meta)
+**Two readiness states.** "Connected" (socket open) is not "caught up". WhatsApp replays missed messages first, then sets `receivedPendingNotifications`. We only raise "new message" alerts and drafts after catch-up. Anything before that is treated as backfill (VERIFIED, r03).
 
-**Stage 0: Unblock and spikes (weeks 1-2)**
-- Connector fixes. (Docker, the port move and the S3 health-check fix are done.)
-- **Meta approvals start on day 1:** business verification, Tech Provider, app review, test number.
-- Spike A: a real UAE number goes through Coexistence signup and sends webhooks into a small backend.
-- Spike B: parse 20 real exports from UAE phones (iPhone and Android, English and Arabic). Keep the files in an encrypted folder outside git, and delete them when Stage 0 ends.
-- Spike C: link a **spare** number through the connector and leave it running for 7 days. Count disconnects, missed messages and any warnings from WhatsApp.
-- Lawyer question: can offering Web mode cost us Meta Tech Provider status, and what must our terms say about ban risk?
-- *Go/no-go:* if Spike A fails on UAE numbers, Web mode becomes the main mode for beta, and everything else waits for a fresh decision. Do not start Stage 1 until this is settled.
-- *Done when:* messages and phone echoes reach our backend in under 5 seconds, and the parser reads at least 95% of test messages correctly.
+### 4.4 Storing the WhatsApp login (auth state) safely
 
-**Stage 1: Data core and web inbox v1 (weeks 3-7)**
-- Database tables, signed webhook intake, duplicate checks, per-chat queue, privacy gate, login, encrypted tokens.
-- WebSocket gateway.
-- Chat list, thread, send box, source badges, 24-hour chip, tags.
-- *Done when:* an agent can read and reply to live chats in our web app, and phone replies appear there within seconds.
+**Main point:** the stored login is the most sensitive thing we hold. Anyone with it can read and send as the agent, so it is encrypted, locked to one tenant, and never logged.
 
-**Stage 1b (in parallel, can start in week 2): Export import for style**
-- Upload, clean, parse, mask, preview, raw-file deletion, audit log.
-- A per-agent style guide built from the agent's own lines.
+**What it contains:** account credentials plus a store of encryption keys: pre-keys, sessions with each contact, group sender keys, app-state keys, and three key types that Baileys 7 needs, named exactly `lid-mapping`, `device-list` and `tctoken` (VERIFIED, r01, r12). A store missing those three breaks group decryption (VERIFIED, r02). Keys change on almost every message. A dropped key write makes later messages undecryptable after a restart (VERIFIED, r01, r12). The credentials row also grows as history is processed, because it records processed history batches (VERIFIED, r12).
 
-**Stage 2: Export matched to live chats (weeks 8-9)**
-- Overlap check, gap flags, per-contact deletion.
-- *Done when:* an export imports with no duplicates, gaps are shown rather than dropped, and the raw file is deleted after confirmation.
+**Design** (r12):
+1. **Our own key store** implementing Baileys' `SignalKeyStore` interface (`get`, `set`, `clear`), backed by two Postgres tables: `wa_auth_creds` (one row per session) and `wa_signal_keys` (session, key type, key id, encrypted value). `set` must finish writing before it returns. Serialisation uses Baileys' `BufferJSON` helpers; plain JSON corrupts binary keys (VERIFIED, r01, r12).
+2. **Speed layer:** wrapped with Baileys' `makeCacheableSignalKeyStore`, with an in-process memory cache per session only, never shared between processes.
+3. **Encryption, as two locks:** every value is locked with its own agent's key (AES-256-GCM), and that agent key is itself locked by one master key held in AWS KMS in the UAE region. The agent's id is bound to each ciphertext, so rows cannot be swapped between agents. A separate KMS key per agent would add a per-key monthly charge for every agent (VERIFIED, r12); the saving is not yet measured. Rotating the KMS master key does **not** re-encrypt old rows or fix a leaked agent key. For that, we re-encrypt with a new agent key, tracked by a `dek_version` column (VERIFIED, r12).
+4. **Row-level security** on both tables, filtered by the session's tenant. The app's database role cannot bypass it (VERIFIED, r12, r17; already set up in `infra/postgres/init.sql`).
+5. **Never log it:** a logger filter strips auth objects. CloudTrail alerts on unusual KMS decrypt volume.
+6. **Backups:** restoring an old backup restores stale keys and can break a session. After any restore we flush caches and, if errors persist, ask the agent to re-link (r12).
+7. **Logged out = delete:** when the agent logs us out (code 401), the old login rows are archived and deleted. A re-link always creates a fresh device identity (r07).
 
-**Stage 2b: WhatsApp Web mode (weeks 10-12)**
-- WAHA or our Baileys code behind the same inbox adapter, on its own servers.
-- Many sessions at once, encrypted login files, one UAE IP per number.
-- Chat list, contacts, media to S3, read receipts, live groups, two-way label sync.
-- Watchdog for silent sessions, a re-link flow instead of quitting, health lights, caps, kill switch.
-- Risk acknowledgment screen in onboarding.
-- *Done when:* a test number runs 14 days with no missed messages, recovers on its own from restarts, and the kill switch works.
+### 4.5 History: what arrives when we link, and what we keep
 
-**Stage 3: Brain v1, suggest-only (weeks 13-16)**
-- Library upload, using Docling (a tool that turns PDFs and documents into text).
-- Search that combines meaning-based search (pgvector) with keyword search. Facts carry dates.
-- Ghost-bubble drafts, lead extraction, Hot/Warm/Cold tags.
-- A test set of 200-500 scripted chats, run with promptfoo (a tool that scores AI answers).
-- Langfuse (a tool that records each AI step) for tracing.
-- *Done when:* drafts pass the test set, appear within seconds and contain no wrong figures.
+**What WhatsApp sends.** When a new linked device connects, the phone pushes history in typed chunks: initial bootstrap, recent, full, on-demand, push names and so on. Each arrives as a `messaging-history.set` event with chats, contacts, messages, progress and a "latest" flag (VERIFIED, r04). Desktop identities with `syncFullHistory: true` receive "significantly more" history (VERIFIED, r01). How many months or messages is **not published** (UNVERIFIED, r04, r19). We measure it on a spare number in Stage 0.
 
-**Stage 4: Beta (weeks 17-19 setup, then run)**
-- AWS me-central-1 hosting, backups, alerts.
-- Onboarding: mode choice (Official or Web), app-type check, privacy picker, Embedded Signup or QR link, export upload, library upload, phone-offline warning.
-- The web app installs on the phone as a home-screen app (a "PWA").
-- Private beta with 10-15 agents. Web mode only for agents who signed the risk acknowledgment.
-- *Done when:* 60-70% of drafts are sent with little editing, with no wrong figures, and no bans. Any ban in Web mode pauses Web mode for everyone until we know why.
+**Important facts:**
+- **History is one-shot.** It cannot be requested again wholesale after linking. Only app-state (labels, archive and so on) can be re-synced (VERIFIED, r04).
+- **Older messages can be pulled later**, 50 per request, with `fetchMessageHistory`, starting from the oldest message we hold (VERIFIED, r04).
+- **Media is never included** in history. Each photo or voice note must be downloaded separately, and old media may already be deleted from WhatsApp's servers (VERIFIED, r04).
+- **History comes newest-first** and must be re-sorted before we number the messages (VERIFIED, r11).
 
-**Stage 5: Automation (weeks 20-25)**
-- Autopilot per contact or tag, human-like timing, handover.
-- "Let me confirm" replies and promise tracking.
-- Calendar booking, lead stages, Today view.
-- Portal-lead email parsing, voice-note transcription, Stripe billing.
+**Our policy:**
+1. **First link: full history on.** This is our one chance to get group history and the agent's writing style. It needs **two** settings: `syncFullHistory: true` asks the phone for full history, and an overridden `shouldSyncHistoryMessage` makes Baileys actually keep the full-history chunks. By default Baileys skips them, so `true` alone would change nothing (VERIFIED, r04). The research notes disagree here: r04 and r12 prefer leaving full history off to keep storage and login-row size small, while r07 and r19 prefer it on. We choose on, because groups and voice learning depend on it, and we control size on our side (next points). Stage 0 measures what it really costs.
+2. **Quarantine first.** History rows go into an encrypted staging table, not the inbox, until the agent finishes the privacy picker (4.2). If the agent does not finish within 72 hours, quarantine is deleted and only live messages are kept.
+3. **Retention window** (proposed; your decision): keep one-to-one history for 12 months and group history for 3 months; drop older rows at release.
+4. **Media from history is not downloaded upfront.** It is downloaded when the agent opens the chat, or when the AI needs it, which avoids gigabytes of downloads per agent.
+5. **Track sync health.** `messaging-history.status` reports progress. A pause longer than 120 seconds (Baileys' own constant) shows "history still loading" on the health screen (VERIFIED, r04).
+6. **Exports fill the gaps** (section 10).
 
-**Stage 6: Phone app and outbound (weeks 26-33)**
-- Expo app: one-tap approval, push notifications, share-sheet import.
-- Lead imports.
-- **Outbound is locked until a UAE lawyer signs off.** It needs:
-  - a recorded opt-in from each client, as Meta requires
-  - checks against the Do Not Call registry
-  - a 9am-6pm limit enforced in code
-  - caps, and an automatic pause when number health drops
-  - approved templates only
+### 4.6 Groups
 
-  Resolution 56 of 2024 may bar individuals from marketing on personal numbers (UNVERIFIED).
+Groups are the reason we launch on WhatsApp Web, so they get first-class treatment (r02).
 
-**Stage 7: Expansion**
-- Team views, Instagram and Facebook, Saudi deployment.
+**What we can do through Baileys** (all VERIFIED, r02):
+- **List every group** the agent is in with one call, `groupFetchAllParticipating()`. The result includes name, description, owner, settings (admins-only posting, admins-only editing, join approval), size, participants with admin roles, disappearing-message timer, invite code, and parent community.
+- **Follow changes** with four events: groups added, group settings changed, participants added/removed/promoted/demoted, and join requests.
+- **Read every group message with its sender.** In a group, the chat id is the group and the sender is a separate `participant` field. In Baileys 7 the participant is usually a **LID**, an anonymous WhatsApp id, with the phone-number form in `participantAlt` when known.
+- **Send, reply (quote), and mention** members.
+- **Admin actions** (only when the agent is an admin): add or remove people, change the name or description, admins-only mode, invite links, approve join requests.
+- **Communities:** a community is a parent group with sub-groups. Its sub-groups are normal groups for messages.
 
-## 9. Decisions for you
-1. **Offer the WhatsApp Web mode?** **Decided 2026-11-27: yes, at launch**, as an opt-in mode under the section 4 conditions. Stage 0 still checks the Meta and legal risk before any agent uses it.
-2. **Require the WhatsApp Business app?** Recommend: yes for official mode. Agents on personal WhatsApp can use only Web mode.
-3. **Phone in beta: home-screen web app or native app?** Recommend: the home-screen web app, which saves about 6 weeks (our guess). Native app in Stage 6.
-4. **Groups:** the AI never replies in groups. Official mode: history from exports only, read-only. Web mode: live, read-only for the AI.
-5. **Upload by email address?** Recommend: no. The file would pass through mail servers.
-6. **Pricing:** add WhatsApp template costs to the price model before setting the Team price. Recent UAE rates come from vendors only.
-7. **Keep this narrow:** sales, viewings and listings only. Meta bans general-purpose AI assistants (from press reports; Meta's text not yet checked).
+**Design:**
+1. **Tables** `groups` and `group_members`, keyed by the group id and the member's LID, with the phone form stored when known (schema in 8.3).
+2. **Bootstrap once, then follow events:** after catch-up, call `groupFetchAllParticipating()` once and store everything, then update from events. Never call it in a loop. A **daily reconciliation** repeats the call and compares, because there is no reliable event for "the agent was removed from a group" (UNVERIFIED, r02).
+3. **Group cache:** the `cachedGroupMetadata` setting points to a Redis cache with 5-minute expiry, refreshed on every group event, on new groups and after the bootstrap call. Without it, every group send re-fetches the member list, which the Baileys docs name as a cause of rate limits and bans (VERIFIED, r01, r02, r03). The cost is up to 5 minutes of staleness (UNVERIFIED, r02).
+4. **Per-group opt-in:** the agent ticks which groups Mr. Agent watches. Unticked groups are mirrored for the inbox only if the agent wants, and the AI never reads them.
+5. **AI in groups:** the AI **drafts only when the agent is mentioned or a message clearly asks the agent something**, and never sends without approval. Group sends are the highest-risk action, because many people see them at once.
+6. **Announcement-only groups:** if only admins can post and the agent is not an admin, the screen shows the group as read-only (VERIFIED field `announce`, r02).
+7. **Group send pacing:** at most one send per group every 3-5 seconds, and a cap on AI-assisted group replies per hour (numbers UNVERIFIED; WhatsApp publishes none, r02). All group sending pauses when WhatsApp's restriction signals appear (the reach-out time-lock or message capping, section 4.13) (r02).
+8. **Invite codes are secrets:** stored encrypted and never logged (VERIFIED field `inviteCode`, r02).
 
-## 10. Compliance gates
-- **UAE telemarketing (Resolutions 56 and 57 of 2024):**
-  - 9am-6pm and the Do Not Call registry, enforced in code.
-  - Whether the rules cover WhatsApp messages, and whether they bar marketing from personal numbers, is UNVERIFIED. A lawyer must answer this before Stage 6.
-- **Real estate ads:** Trakheesi permit, BRN/ORN, no guaranteed-return claims.
-- **UAE data protection law (PDPL), for exports:**
-  - The agent is the "controller", the one responsible for the clients' data. We are the "processor" under a data processing agreement.
-  - The agent confirms a lawful basis for each chat and chooses chats by allow-list.
-  - Private chats, AI Off chats and Advanced Chat Privacy chats are never imported or used by the AI.
-  - Masking, raw-file deletion and per-contact deletion are in place. Data is stored in the UAE.
-  - The executive regulations are still not issued, per secondary sources.
-- **Meta's AI rules:** each agent's data is used only for that agent. No pooled training.
-- **Security:** signed webhooks, encrypted tokens, agent login, audit log.
-- **WhatsApp Web mode:** it breaks WhatsApp's terms. Our terms must say so plainly, the agent signs the risk acknowledgment, and a lawyer reviews our liability and the Meta Tech Provider risk before beta.
-- **Licences:** avoid AGPL. Check the Evolution and WAHA Plus terms before using either.
-- **Before paid launch:** AI disclosure, privacy policy, terms, data processing agreement, and a UAE lawyer's review.
+**Group limitations:**
+- Group members' phone numbers may never be known. The anonymous LID can only be turned into a phone number if WhatsApp has already shown us the pair (VERIFIED, r02). Member names come from whatever each member set as their own name, so they may be blank or odd (VERIFIED, r02). Identity handling is in 4.7.
+- After the agent re-links, **group messages may fail to decrypt** in Baileys rc14, because the group encryption keys ("sender keys") cannot be recovered. This is open issue #2884 with no fix yet (VERIFIED, r03). A related rc13/rc14 fault (issue #2901) can break group decryption after ordinary sends too (VERIFIED, r03). Rules: avoid re-linking, keep sessions alive, and **never loop retries on a group decryption failure**, because there is no known repair path (r03). We also watch the upstream fix and test each Baileys upgrade on a group-heavy spare number.
+- Group size and group rate limits are not published (UNVERIFIED, r02).
+- Group members never agreed to Mr. Agent processing their messages. This is a legal question for the UAE lawyer (section 12; r18).
 
-## 11. Open items to verify
-- Coexistence on a real UAE number (Stage 0 go/no-go), and Meta's official list of unsupported countries.
-- History length: 180 days vs "6 months".
-- Real export formats from UAE phones, in English and Arabic.
-- Whether the desktop export works in the UAE.
-- The export size limit.
-- Whether the API can detect Advanced Chat Privacy.
-- Read receipts and typing indicators under Coexistence.
-- UAE template prices.
-- Meta review times.
-- PDPL executive regulations, and whether consent is the only lawful basis that fits.
-- Whether the telemarketing rules cover WhatsApp and personal numbers.
-- Meta's own AI-provider terms text.
-- The TanStack Virtual licence.
-- WAHA Plus pricing.
-- Gulf Arabic transcription quality.
-- Portal email formats.
+### 4.7 Contacts and identity: phone numbers vs LIDs
 
-## 12. Next steps
-1. Done 2026-11-27: Docker works and all local services pass their checks.
-2. **You:** start Meta business verification (Meta Business Settings > Security Centre > Start verification).
-3. **You:** collect 20 real exported chats from friendly agents, with their clients' permission (iPhone and Android, English and Arabic). Send them to us through an encrypted share, not by email.
-4. **You:** answer decisions 2-7 (decision 1 is settled: Web mode at launch).
-5. **You:** find a UAE lawyer for the Web-mode and Meta Tech Provider question (Stage 0).
-6. Then we build Stage 0, starting with the connector fixes, the UAE Coexistence test and the 7-day Web-mode test on a spare number.
+**Main point:** the same person can appear under two different ids, so we store one "person" with both ids attached. That way a contact's history is never split in two.
 
-## Sources
-Checked in this research round:
-- https://developers.facebook.com/documentation/business-messaging/whatsapp/embedded-signup/onboarding-business-app-users
-- https://developers.facebook.com/documentation/business-messaging/whatsapp/webhooks/reference/smb_app_state_sync
-- https://developers.facebook.com/documentation/business-messaging/whatsapp/messages/send-messages
-- https://www.infobip.com/docs/whatsapp/manage-integration/coexistence
-- https://docs.360dialog.com/docs/hub/embedded-signup/whatsapp-coexistence
-- https://chakrahq.com/article/whatsapp-coexistence-live-eu-uk-europe-whatsapp-business-for-api-live/ (vendor)
-- https://faq.whatsapp.com/en/android/23756533
-- https://faq.whatsapp.com/378279804439436
-- https://faq.whatsapp.com/5957850900902049
-- https://blog.whatsapp.com/introducing-advanced-chat-privacy
-- https://eff.org/deeplinks/2025/09/what-whatsapps-advanced-chat-privacy-really-does
-- https://www.whatsapp.com/legal/terms-of-service
-- https://techcrunch.com/2025/10/18/whatssapp-changes-its-terms-to-bar-general-purpose-chatbots-from-its-platform
-- https://raw.githubusercontent.com/WhiskeySockets/Baileys/master/README.md
-- https://waha.devlike.pro/docs/engines
-- https://waha.devlike.pro/docs/overview/how-to-avoid-blocking/
-- https://github.com/evolution-foundation/evolution-api/releases
-- https://raw.githubusercontent.com/evolution-foundation/evolution-api/main/README.md
-- https://github.com/Pustur/whatsapp-chat-parser
-- https://unpkg.com/whatsapp-chat-parser@4.0.2/README.md
-- https://ui.shadcn.com/docs/changelog/2026-06-chat-components
-- https://tanstack.com/virtual/latest/docs/chat
-- https://shopify.github.io/flash-list/docs/v2-changes
-- https://github.com/FaridSafi/react-native-gifted-chat
-- https://docs.expo.dev/guides/local-first/
-- https://supabase.com/docs/guides/realtime/migrate-from-postgres-changes
-- https://tailwindcss.com/blog/tailwindcss-v3-3
-- https://isitreallyfoss.com/projects/twenty
-- https://www.npmjs.com/package/@virtuoso.dev/message-list
+- A **PN id** is built from the phone number (`9715...@s.whatsapp.net`). A **LID** is an anonymous id WhatsApp uses to hide numbers, mostly in groups (`...@lid`) (VERIFIED, r01).
+- New encryption sessions in Baileys 7 use LIDs by default. Phone number to LID can be looked up through WhatsApp. LID to phone number only works for pairs we have already seen, and often fails for people we have not (VERIFIED, r01, r02).
+- Message keys carry both forms when known (`remoteJidAlt`, `participantAlt`) (VERIFIED, r01).
+- **Design:** a `persons` table with LID, phone id, username and display name, plus an identity table filled from every message key, `contacts.upsert`, history mappings and `lid-mapping.update`. That last event is "not always emitted yet", so it cannot be the only source (VERIFIED, r01). We never compare ids as plain text or split them at `@`; we use Baileys' helpers (VERIFIED, r01).
 
-Secondary sources (law-firm summaries, not official text):
-- https://cms.law/en/are/legal-updates/uae-legal-reforms-new-uae-data-protection-law
-- https://resourcehub.bakermckenzie.com/en/resources/global-data-and-cyber-handbook/emea/uae/topics/legal-bases-for-processing-of-personal-data
-- https://dataguidance.com/jurisdictions/united-arab-emirates-federal
-- https://www.clydeco.com/en/insights/2024/07/uae-tightens-telemarketing-regulations-what-you-ne
+### 4.8 Media: photos, voice notes, documents
 
-Not yet checked:
-- https://uaelegislation.gov.ae/en/legislations/1972/download (official PDPL text)
-- https://www.whatsapp.com/legal/business-solution-terms
-- https://developers.facebook.com/documentation/business-messaging/whatsapp/solution-providers/get-started-for-tech-providers
-- https://uaelegislation.gov.ae/en/legislations/2519/download (official text of a 2024 telemarketing resolution)
+- **Live media:** downloaded as soon as it arrives with `downloadMediaMessage`, streamed into S3, and stored as a pointer. If WhatsApp has already deleted the file, Baileys asks the agent's phone to re-upload it, via the `reuploadRequest` setting (VERIFIED, r01).
+- **History media:** downloaded on demand only (4.5). History never includes media, and WhatsApp deletes old media, so some old photos or voice notes cannot be recovered even with a re-upload request (VERIFIED, r04).
+- **Sending media:** from S3 as a stream, so large files never sit fully in memory (VERIFIED, r01).
+- **Thumbnails:** need `sharp` (images) and `ffmpeg` (video) on the server (VERIFIED, r01).
+- **Storage keys:** content-addressed (by the file's fingerprint), so a crash between the S3 upload and the database commit leaves at most an orphan file. A nightly job cleans orphans (r11).
+
+### 4.9 Labels and chat organisation
+
+- **Labels exist only on the WhatsApp Business app** (VERIFIED, r04). Agents on personal WhatsApp have none. We show our own tags for everyone, and sync them both ways with WhatsApp labels only once we have seen a label event from that account. **The phone wins:** our label copy is a cache that changes made on the phone overwrite (r04, r06).
+- **Calls:** `addChatLabel` and `removeChatLabel`, and the events `labels.edit` and `labels.association`. We never hand-build label changes through `chatModify`. Label colours are limited to 20 fixed slots (VERIFIED, r04).
+- **Archive, mark read, clear, delete** go through `chatModify`. A malformed call **can log the agent out of all devices** (VERIFIED, r01, r04). So these four actions are wrapped in a validator that requires the chat's real, current last message from our store; it refuses to run with an empty or stale one. Pin and mute are safe to call; our screen shows them only after WhatsApp confirms them with a `chats.update` event (r04).
+- **App-state sync errors (labels, archive, pin, mute):** Baileys retries a failing collection only twice, then gives up, and that state goes stale **silently** (VERIFIED, r04). So we must build our own recovery: retry the failing collection with `resyncAppState([collection], false)`, treat "missing key" errors as wait-and-retry, and alert when a collection stays unsynced after Baileys' two attempts (r04).
+
+### 4.10 Sending: the full path of one reply
+
+1. The agent taps **Send** on a draft. Our app sends `POST /v1/chats/:id/messages` with an idempotency key, so a double tap never sends twice (r17).
+2. The API writes the message as `queued` plus an outbox row in **one transaction** (r11, r17).
+3. **Send guard checks:** the session is healthy; the number is not restricted (4.13); the chat had an inbound message in the last 30 days (reply-only); we are within hourly and daily caps; it is not a group with admins-only posting; the kill switch is off.
+4. **Human-like cadence:** mark the client's last message read; wait; then send. If the agent has switched on "show typing" (off by default; r01 advises typing presence only with the agent's opt-in), show "typing…" for about 1-3 seconds per 100 characters (minimum 2, maximum 20 seconds) first. That formula is our own heuristic (UNVERIFIED); WAHA's community guidance only says to show typing before sending (r08). Presence expires after about 10 seconds, so long typing is refreshed (VERIFIED, r01).
+5. The session host calls `sendMessage`, stores the WhatsApp message id, and updates the row to `sent`.
+6. Receipts update the state: sent, delivered, read, played. States only ever move forward, so a late receipt cannot downgrade "read" to "delivered" (r17).
+7. Our own copy also arrives back as an event (`emitOwnEvents`, r01). The idempotent insert recognises it by its key (message id plus chat plus sender side, section 8.2) and does not create a duplicate (r03).
+8. **Failures:** we keep our own attempt counter and do not rely only on Baileys' retry counter, because of open bug #2802 (VERIFIED, r03). After 3 failed attempts the message is marked `failed`, and the agent sees "not sent, tap to retry".
+
+**Read receipts:** we never mark everything as read. We only mark read when the agent opens the chat in Mr. Agent or replies (VERIFIED: read receipts are per message, r01; the policy is ours).
+
+### 4.11 Disconnects: what we do for each code
+
+Baileys does not reconnect by itself (VERIFIED, r01). Every disconnect code gets its own rule (codes VERIFIED in Baileys rc14, r01, r03):
+
+| Code | Name | What it means | What we do |
+|---|---|---|---|
+| 515 | restartRequired | Normal right after linking | Reconnect immediately, no delay, reset nothing |
+| 428 | connectionClosed | Server or network closed it | Reconnect with backoff |
+| 408 | connectionLost / timedOut | Dropped or slow (two causes share one number) | Reconnect with backoff |
+| 503 | unavailableService | WhatsApp servers busy | Reconnect with longer backoff |
+| 440 | connectionReplaced | Another copy of this login connected | Check the Redis lease from 4.3 first; reconnect slowly; alert, as it is probably our bug |
+| 401 | loggedOut | The agent removed the device, or WhatsApp revoked it | **Stop.** Mark the session `needs_relink`, archive the login (the archive is never reused to connect), push "Reconnect WhatsApp" to the agent, pause drafts. Never exit the process. |
+| 403 | forbidden | Account banned or blocked | **Stop.** Mark the session `restricted`, alert us, show the ban guide (4.13) |
+| 500 | badSession | Login state unusable (some stream errors are mislabelled as this, issue #2899) | Retry twice, then treat as 401 |
+| 411 | multideviceMismatch | Device pairing mismatch | Retry twice, then treat as 401 |
+
+**Backoff:** exponential with full jitter (random spread). Starts at 1 second, doubles, caps at 60 seconds, then 5 minutes after 5 straight failures. The failure counter resets only after the connection has stayed up for 60 seconds, so a flapping session cannot reset itself (r03; numbers are our design, UNVERIFIED).
+
+### 4.12 Watchdogs and health
+
+**The silent session problem:** a session can show "connected" and answer queries while receiving no messages at all. The phone still gets them. This is open issue #2908 (VERIFIED, r03). Related open issues: stuck in "connecting" forever (#2913), and deaf after a dropped download during sync (#2917) (VERIFIED, r03).
+
+**Watchdogs:**
+1. **Inbound silence:** track the last inbound event per session. If the session is connected and caught up, but has been silent longer than its normal pattern (3 times its usual daytime gap, minimum 15 minutes), run an active check, then rebuild the socket while keeping the login. If it is still silent after 30 minutes, mark it "suspected deaf" and alert us (r03, r20).
+2. **Stuck connecting:** "connecting" for more than 2 minutes means rebuild.
+3. **Stuck history sync:** a pause longer than 120 seconds shows on the health screen (r04).
+4. **Lease loss:** if a lease renewal fails, close immediately (4.3).
+5. **Health signals per session:** state, last inbound time, last outbound time, reconnect count, current egress IP, restriction state, history progress. Shown on the agent's health screen and in our ops dashboard.
+
+### 4.13 Not getting the agent's number banned
+
+**Honest framing:** using Baileys at all breaks WhatsApp's terms, which forbid unofficial clients, reverse engineering, automated or bulk messaging, and disguising location through proxies (VERIFIED, r08). Nothing here makes it compliant. It only lowers the chance of a restriction. WhatsApp's rules for when it bans are secret. The numbers below come from WAHA's community guidance and our own caution, not from WhatsApp (r08).
+
+**What WhatsApp itself tells us.** Three separate things:
+- **The time-lock field** we read from Baileys: `reachoutTimeLock` on the connection state. While it is active, WhatsApp blocks outgoing messages for a period (VERIFIED, r01).
+- **The capping event** from Baileys: `message-capping.update`. It reports a quota on messages to new chats, with statuses NONE, FIRST_WARNING, SECOND_WARNING and CAPPED (VERIFIED, r01).
+- **Error codes on failed sends**, as reported by WAHA's documentation: 463 for the time-lock and 475 for capping (VERIFIED as WAHA's reporting, r08). Baileys' own types also name `463` (account restriction) and `479` (stale device session); we treat both as incidents, not routine log lines (r03, r19).
+
+The session can still look "working" while these are active (VERIFIED, r08), so we poll them. **While time-locked, even replies to existing chats have been reported failing with 463** (issue #2698, VERIFIED, r08). So "reply-only" is not fully safe during a time-lock.
+
+**Mr. Agent anti-ban policy** (proposed, for your approval):
+
+| Rule | Value | Source |
+|---|---|---|
+| Who we can message | Only chats where the client wrote in the last 30 days. Cold outreach refused in code | r08, WAHA |
+| Informed consent | Web mode is opt-in and clearly labelled; the agent ticks that linking can get their number banned and that the official channel is the safe path | r08 |
+| Send volume through Mr. Agent | Max 25 per hour and 200 per day per number; max 4 per contact per hour | r08 (WAHA community guidance, not WhatsApp) |
+| Quiet gap after a burst | After any burst of sends, stop for 60 minutes | r08 |
+| Gap between messages to the same person | 30-60 seconds, random | r08 (WAHA) |
+| Gap between any two sends | At least 20 seconds | r08 |
+| Typing indicator before each send | Only if the agent opts in; 1-3 seconds per 100 characters, min 2, max 20 (our heuristic, UNVERIFIED) | r01, r08 |
+| Sending hours for AI-assisted sends | 08:00-22:00 Dubai time; later approvals wait for morning unless the agent overrides | r08 (our choice) |
+| Broadcasts and identical blasts | Never through Web mode | r08 |
+| Status / Stories | Never through Web mode (permanent bans reported, issue #2309) | r08 |
+| Warm-up for a newly linked number | Complete profile (photo, name, about) before linking; week 1: draft only, no sends through Mr. Agent; week 2: max 20 per day; then normal | r08 (our conservative guess, UNVERIFIED) |
+| On FIRST_WARNING or error 463 | Freeze new-contact sends and halve volume (r08's suggestion, UNVERIFIED as sufficient: 463 can hit existing chats too) | r08 |
+| On SECOND_WARNING or error 475, or the agent sees a warning on the phone | Stop all sends from Mr. Agent until the state clears; switch the number to draft-only for 7 days | r08 |
+| On restriction | **Never** restart, log out or re-link to "fix" it; that adds suspicious device events | r08 |
+| Linked devices | Exactly one Mr. Agent session per number, never re-linked on a schedule | r07, r08 |
+| IP address | One stable UAE address per number (4.14) | r08, r13 |
+| Kill switch | Per number and global; flips to "view and draft only" | r08 |
+| Marketing language | Never advertise "auto-reply on your WhatsApp". Mr. Agent helps the agent reply; the human approves | r08 |
+
+**Ban playbook** (ready before beta): detect it (code 403, or a logout plus a ban notice); stop everything for that number; give the agent a step-by-step guide to WhatsApp's in-app "Request a review"; record what happened. Once the official channel exists, offer to move the number to it (section 5). Appeals often fail (UNVERIFIED, r08).
+
+### 4.14 Network addresses (proxies) and hosting placement
+
+- **Main point:** each agent's number always connects from the same UAE internet address, like a person who always uses the same home Wi-Fi.
+- Baileys takes a proxy through two settings: `agent` for the connection and `fetchAgent` for media (VERIFIED, r13). We use `https-proxy-agent`, which supports WebSockets (VERIFIED, r13).
+- **Plan:**
+  1. A `session_egress` table: one row per session with proxy type, host, port, a credentials reference stored in AWS Secrets Manager, country, and assigned date.
+  2. **Start with dedicated static UAE datacenter IPs, one per number.** Move a number to a residential or mobile proxy only if it shows connection symptoms (instant logouts, repeated QR requests) within 7 days (r13).
+  3. **Check the exit IP at every connect** through an IP-echo call, and alert if it changes without a deliberate re-pin.
+  4. **Fail closed:** if a session has a proxy record but the proxy cannot be built, refuse to connect. A silent direct connection would leak the datacenter address (r13).
+  5. **Never rotate an IP mid-session.** When WhatsApp sees a session move to a new network, it can demand a new QR code or put the session in a failed state that needs re-linking (VERIFIED, r13).
+  6. **Never share one proxy IP between two numbers.**
+- **Honest limits:** no source proves that WhatsApp scores datacenter IPs worse, or that residential proxies reduce bans (UNVERIFIED, r13). Proxies also sit against WhatsApp's no-proxying clause (VERIFIED, r08). A shared proxy provider sees our traffic metadata (r13).
+
+### 4.15 Engine fallback: if Baileys breaks
+
+Baileys 7.0.0-rc14 is a not-yet-final version (a "release candidate"). Version 8 is already documented upstream as the next migration, with a class-based design, whatsmeow integration and **a new auth system** (VERIFIED, r01, r06). Upgrading will therefore force changes to our login store, so the store and the engine must stay swappable. WhatsApp can also break Baileys overnight.
+
+- **Engine seam:** our session host talks to an `Engine` interface, never to Baileys directly. The interface covers connect, send text, send media, group metadata, labels, the message, history and connection events, and the restriction state (r06). Baileys is the first implementation.
+- **Fallback 1: WAHA with the GOWS engine** (Go, no browser). Apache-2.0 licence; all former paid features have been free since version 2026.6.1. It has full group support, but label events only on some engines (VERIFIED, r05). Caveats: its responses and webhook payloads differ a lot between engines, so our parser must be tested per engine; it is a single-maintainer project with about 475 open issues; and its browser engines use far more memory (VERIFIED, r05). We stand up a WAHA sidecar in staging during Stage 4 and run two spare numbers through it, so the fallback is proven before we need it.
+- **Fallback 2: whatsmeow** (Go; the engine behind the mautrix bridges, MPL-2.0 licence) as a small Go sidecar (r06).
+- **Not used:** whatsapp-web.js (one Chrome browser per session; communities not supported); Evolution API (extra licence conditions and telemetry by default) (VERIFIED, r06).
+- **Per-agent engine column** (`wa_engine = 'baileys'`) from day one, so switching needs no data migration (r06).
+
+---
+
+## 5. The Meta Cloud API (channel two, after launch)
+
+### 5.1 What it is and what it gives
+
+The Cloud API is Meta's official, hosted WhatsApp API. We send with a web request and receive messages as signed webhooks (automatic messages from Meta to our server). It has no unofficial-client ban risk (VERIFIED, r09). An agent's existing number joins through **Embedded Signup with Coexistence**: the WhatsApp Business app keeps working on the phone while our system is connected to the same number (VERIFIED, r09).
+
+**Gains:** official status, reliable webhooks, delivery receipts, templates for messaging outside the 24-hour window, and 20 messages per second. It removes the **unofficial-client** ban risk because Meta runs the connection, but not spam enforcement: complaints, missing opt-in and template misuse can still get a number restricted (VERIFIED, r09).
+
+**Cost** (VERIFIED, r09):
+- Messages from clients are free.
+- The first 1,000 delivered service messages per number per month are free; after that, each delivered message is billed at the rate in Meta's downloadable rate cards.
+- Messages the agent sends from the phone app stay free.
+- Billing can be in AED, and the currency is fixed when the account is created.
+
+**Who can use it** (VERIFIED, r09, r10):
+- Only numbers on the **WhatsApp Business app**: never personal WhatsApp, and never a number already on the API. It is app first, API second.
+- Vendor-observed extra gates (not Meta's own text): the Business app account must be active for at least 7 days (30 recommended), with no marketing messages enabled, and not connected to Business Suite or Business AI. A linked Instagram account or Facebook Page can block onboarding.
+- No blue badge (Official Business Account) on coexistence numbers.
+
+**The 24-hour window** (VERIFIED, r09): the window opens when the client writes or calls, and resets to 24 hours each time. Outside it, the API can only send approved templates. A client message that arrived just before onboarding opens no window. Messages the agent sends from the app neither use nor extend the window.
+
+**Opt-in duty** (VERIFIED, r09): explicit opt-in for every contact we message; anything that mentions an offer uses approved Utility templates.
+
+**Losses on the agent's phone when they switch** (VERIFIED, r09, r10):
+- **Groups are not supported and not synced.** Group work stays on the phone only.
+- Disappearing messages and view-once are turned off for one-to-one chats; live location is off; broadcast lists become read-only.
+- Labels, quick replies, catalog and stories stay in the app but are invisible to the API.
+- **All linked devices are unlinked**, including Mr. Agent's Web session.
+- History sync covers about the last 6 months of one-to-one chats (approximate; no exact cap is published), runs once, and must happen within 24 hours. If the agent does not tap **Confirm** to share history, one webhook arrives with error `2593109`, and history is lost unless they fully re-onboard.
+- WhatsApp for Windows and WearOS can never be re-linked, and messages from "unsupported" companion devices never reach our webhooks. We must assume our Baileys device counts as unsupported until tested.
+- The Business app must be opened at least once every 13 days (vendor-observed Coexistence rule), and **never uninstalled**, because uninstalling disconnects the account. The separate 14-day linked-device rule (4.2) also applies.
+- Media in official mode: media ids expire after 7 days and download links after 5 minutes, so we download immediately. Size caps: images 5 MB, video and audio 16 MB, documents 100 MB (VERIFIED, r09).
+
+**Requirements:** Business app (not personal WhatsApp) version 2.24.17 or later; Meta business verification; becoming a Meta **Tech Provider**; App Review with two demo videos and advanced access to two permissions (VERIFIED, r09). Embedded Signup v2/v3 were deprecated on 15 October 2026, so we target v4 or v5 (VERIFIED, r09). **Coexistence availability in the UAE is unverified**: no Meta page lists supported countries (r09, r10).
+
+### 5.2 How it plugs in "seamlessly"
+
+**Main point:** the rest of Mr. Agent never knows which channel a message came through. One adapter turns both into the same shape.
+
+- **Inbox adapter interface:** `normalizeInbound(event)`, `normalizeEcho(event)`, `send(channel, draft)` and `capabilities()`. Capabilities include groups yes/no, labels, templates, typing indicator and the 24-hour window. The screens hide or show features from capabilities (r09, r10).
+- **One message table** with a `source` field (`baileys`, `cloud_api`, `echo`, `export`) and a unique `(tenant, wa_message_id)`. The same message arriving through two channels is stored once (r10).
+- **Phone-sent messages** arrive as Baileys events in Web mode, and as `smb_message_echoes` webhooks in official mode (VERIFIED, r09).
+- **Contacts:** in official mode Meta may hide phone numbers behind business-scoped user ids (BSUIDs), so contacts must be keyable by those as well (VERIFIED, r09).
+- **Account health webhooks:** we subscribe to `account_update` and show banners for its events: primary phone inactive (~14 days), companion inactive (~30 days), disconnected, partner removed, offboarded, reconnected, number changed, re-registered. We also subscribe to the "unsupported message" field (code `131060`); that code also fires on a brand-new lead's very first message, which is expected and not an error. After onboarding we check that the number reports `is_on_biz_app: true` and platform `CLOUD_API` (VERIFIED, r09, r10).
+
+### 5.3 Moving an agent from Web mode to official mode
+
+A planned switch, with a way back, run by a state machine (r10): `web_linked → unlink_pending → coexist_onboarded → api_active`, plus an optional `observer_relinked` state for a later read-only pilot.
+
+1. Show a "before you switch" checklist:
+   - groups will no longer be in Mr. Agent;
+   - broadcast lists go read-only and disappearing messages go off;
+   - keep the Business app installed and updated;
+   - tap **Confirm** when asked to share history.
+2. The agent runs Embedded Signup inside Mr. Agent. They type the Business app number, receive a code from Facebook's official business account, then tap Connect, Connect to the Business Platform, and Confirm. They skip phone registration (VERIFIED, r09, r10).
+3. Meta unlinks our Web session. The socket closes; the exact close code is a guess (401 or 403) until test T1 confirms it, so any close during this step is expected and raises no alarm (r10).
+4. Within 24 hours we call `POST /<PHONE_NUMBER_ID>/smb_app_data` twice: first with `sync_type: "smb_app_state_sync"` (contacts), then with `sync_type: "history"`. Each can run **once only**, and we keep each `request_id` for support. Webhooks are answered with "OK" instantly and processed from a queue, because a slow answer loses data for good (VERIFIED, r09).
+5. Merge by message id with what we already hold from Web mode.
+6. The send channel switches to the Cloud API. The first reply to a client who wrote just before onboarding must be a template (5.1).
+
+**The way back** (VERIFIED, r09, r10): Meta's "deregister" API cannot be used on coexistence numbers, so the agent disconnects on the phone (Settings > Account > Business Platform > Disconnect). We see `account_update` `PARTNER_REMOVED`, set the send channel back to Web mode, and re-link with a **fresh** login, never reusing credentials from a logged-out session.
+
+**Running both at once on one number** (Web session plus Cloud API): technically possible after re-linking. But Meta designs only for "supported" companions, and messages sent from unsupported companions do not reach webhooks (VERIFIED, r10). Whether this harms our Tech Provider status is UNVERIFIED. **Rule: never both sending.** Gates from r10:
+- **Any live dual mode:** tests T1-T6 must pass, plus sign-off from a lawyer **and** a Meta partner manager.
+- **Any agent's production number:** tests T1-T8 must pass first.
+- **UAE availability:** test T9, using one Etisalat and one du spare number and recording any error codes.
+
+### 5.4 When to build it
+
+The Meta paperwork starts **now**, in parallel: business verification, the Tech Provider app and app review take days to weeks (r09). The engineering is Stage 6 (section 14), after the Web-mode beta. Groups-heavy agents may stay on Web mode for good.
+
+---
+
+## 6. How it works on the agent's phone
+
+**Main point:** WhatsApp stays on the phone and keeps working. Mr. Agent adds a second app icon (our web app installed on the home screen) for approving drafts.
+
+What the agent experiences:
+- **Client messages still arrive in WhatsApp** as usual, with WhatsApp's own notification, because we keep the session "offline" (`markOnlineOnConnect: false`) (VERIFIED, r01, r14).
+- **Mr. Agent sends its own push notification:** "Ahmed: new draft ready", plus the first ~60 characters. Tapping it opens the chat with the draft. A second notification for the same chat replaces the first (r14).
+- **Replies sent from Mr. Agent go out from the agent's own number**, because our session is one of the account's devices (VERIFIED, r14). That they show in the phone's chat as normal sent messages is expected but not confirmed (UNVERIFIED, r14); it is a Stage 0 test.
+- **Replies typed on the phone appear in Mr. Agent** within seconds, and any pending draft for that chat is dropped. The human always wins (r14).
+- **Two notifications:** the agent gets WhatsApp's notification and ours, and we cannot suppress WhatsApp's (r14). We send ours only when a draft is ready, not for every message.
+- **WhatsApp's unread badge clears** for a chat once Mr. Agent replies or marks it read. So the agent cannot use WhatsApp's unread count as a to-do list; Mr. Agent's inbox is the to-do list (r14).
+
+**Launch phone app = PWA** (an installable website) (r14):
+- **iPhone:** push works only if the web app is added to the home screen, and only on iOS 16.4 or newer. Deleting the home-screen icon ends the subscription (VERIFIED, r14). We show a 3-step "Add to Home Screen, then turn on alerts" card.
+- **Android:** push works in Chrome normally (VERIFIED, r14).
+- **All phones:** permission is asked only from a button tap, never on page load. If the agent taps "Don't allow", they must re-enable it in their phone settings (VERIFIED, r14). Web push is best effort: Focus modes, Low Power Mode and Android battery savers can delay it (VERIFIED, r14).
+- **Push details:** we store each device's endpoint and keys, refresh them when they change, and drop endpoints that return HTTP 404 or 410. Pushes use a 10-30 minute expiry and high urgency for a waiting client, and one "topic" per chat so a newer push replaces the older one (r14).
+- **Offline:** the app shell is cached; the inbox list, the last ~50 messages of open chats and the drafts are stored on the phone; approvals made offline are queued and sent when the signal returns.
+- **Sharing an export file into the app:** works on Android through the web share target; **not on iPhone** in a web app (VERIFIED, r14). iPhone agents upload from the Files app, or from a laptop.
+
+**Later: native Expo app** (Stage 7; r14 suggested earlier, but backend-first moved it): iOS share extension for exports, more reliable push through Apple and Google directly, and background refresh. Expo's push service is hosted in the US. If UAE data rules forbid that, we send to Apple and Google directly (VERIFIED, r14).
+
+---
+
+## 7. Our own screens (black and white, functional only)
+
+Decided: no design work now. Plain HTML styling in black, white and grey, system font, no icons beyond text labels. Readable in Arabic, with right-to-left text per message (`dir="auto"`). Built with Next.js, server-rendered, plus a live connection for updates.
+
+| Screen | What it does | Stage |
+|---|---|---|
+| Sign in | Email and password, or a magic link | 2 |
+| Connect WhatsApp | Risk acknowledgement, number entry, pairing code or QR, live link status, device slots check (max 4 linked devices; the agent counts by hand, r07) | 1 |
+| Privacy picker | Chat list from quarantine; mark Private / AI Off; tick groups to watch; release quarantine | 1 |
+| Inbox | Chat list: name, last message, unread count, source badge, group marker, "draft ready" marker | 2 |
+| Chat | Messages in order, with sender in groups, delivery ticks and media; draft box with Send / Edit / Discard; "why" link showing which facts the draft used; delete-for-everyone on our own sent messages. In official mode (later), when the 24-hour window is closed, the draft box only offers approved templates (r09) | 2 (messages), 3 (drafts) |
+| Contacts and leads | Person, tags (our own; synced with WhatsApp labels when available), Hot / Warm / Cold | 3 |
+| Library | Upload listings, price lists and PDFs; see each fact with its "as of" date | 3 |
+| Import | Upload an export ZIP; pick the matching chat; preview "new / duplicate / gap"; confirm | 3 |
+| Settings | Send limits, sending hours, kill switch, groups opt-in, read-receipt policy | 2 |
+| Health | Session state, last message time, history progress, restriction warnings, phone reminder | 1 |
+| Admin (ours only) | All sessions, leases, egress IPs, alerts, re-link queue | 1 |
+
+---
+
+## 8. The backend
+
+### 8.1 Services
+
+| Service | Job | Notes |
+|---|---|---|
+| `apps/wa-session-host` | Runs WhatsApp sessions (Baileys) and writes events to Postgres | No public port; one session per process at beta |
+| `apps/wa-supervisor` | Session registry, leases, starting and stopping hosts, health API (internal) | Small; also runs the daily reconciliation |
+| `apps/api` | Fastify 5 REST API plus Socket.IO 4 live updates | The only public backend entry point |
+| `apps/workers` | Pipeline workers: claim inbox rows, download media, request drafts, notify, import exports | Node.js; BullMQ for side jobs |
+| `apps/brain` | Builds the AI prompt, retrieves facts, calls Claude, checks figures | Separate so its timeouts never block the pipeline |
+| `apps/web` | Next.js black-and-white screens plus PWA | |
+| `packages/db` | Database migrations and typed queries | |
+| `packages/shared` | Message shapes, inbox adapter interface, action registry | |
+| `apps/wa-connector` | Old prototype: diagnostics only, never deployed | Safety fixes still needed (section 14, Stage 0) |
+
+### 8.2 The message pipeline (never miss, never duplicate, keep order)
+
+**Main point:** every message is written to Postgres exactly once, given a number within its chat, and processed in that order. Redis and queues only make things faster; they never hold the only copy.
+
+**Everyday comparison:** a numbered ticket roll per chat at a deli counter. Each message takes the next ticket number. Staff serve tickets strictly in order. If the same customer is announced twice, the ticket machine refuses a second ticket for the same name.
+
+**What really happens** (r03, r11):
+1. **Privacy gate before anything else.** In the event handler, before the message text is read, parsed, logged or inserted, the chat is checked against the agent's Private list (cached in Redis, backed by Postgres). Private chats are dropped right there, so they are never stored or logged (r04).
+2. **Resolve the chat once.** The same person can arrive under a LID or a phone-number id (4.7), so the chat is first resolved to our one canonical chat id. Otherwise the same message could be stored twice under two ids.
+3. **Insert once.** The session host inserts each message with `INSERT ... ON CONFLICT DO NOTHING` on the unique key `(session_id, canonical_chat_id, from_me, wa_message_id)`. This mirrors WhatsApp's own message key: chat, sender side and id (r03). A separate unique index on `(account_id, session_id, wa_message_id)` catches anything that slips past chat resolution (r11). Repeats from live delivery, offline replay, history, resends and our own echoes become no-ops (VERIFIED as the documented pattern, r03, r11).
+4. **Number it.** The same transaction raises the chat's `next_seq` and stores it on the row. Order comes from `seq`, not from WhatsApp's timestamp, which only has whole seconds (r11). History is sorted oldest-first before numbering. A late phone relay that arrives after newer messages keeps its arrival position, and is marked "arrived late" in the screen. This rule is written down because r11 says either choice must be explicit.
+5. **Claim in order.** Workers claim rows with `FOR UPDATE SKIP LOCKED` ("take the next unlocked row and skip rows another worker holds"), taking only the lowest unprocessed `seq` per chat. Many chats run in parallel; one chat is always processed in order (VERIFIED Postgres features, r11).
+6. **Wake-up.** Workers are woken by Postgres `LISTEN/NOTIFY`, with a 1-2 second polling fallback (r11). The notification only carries a tiny "row N is new" ping, well under Postgres's 8,000-byte limit; the data is always read from the table (VERIFIED, r17).
+7. **Side jobs** (download media, draft a reply, push a notification) go to BullMQ only after the commit, with ids such as `draft-<uuid>`, 5 attempts and exponential backoff. The BullMQ connection uses `enableOfflineQueue: false`, so a Redis outage fails fast and the outbox sweeper retries later, instead of hanging. A provider's "too many requests" reply does not use up an attempt (r11).
+8. **Dead letters.** After bounded attempts, a row moves to `inbox_dead_letters`. The chat continues, the agent sees a count, and we can replay it. One broken message never blocks a chat forever (r11).
+9. **Back-pressure.** If one agent's backlog passes 500 rows, or the oldest unprocessed row is older than 10 seconds, drafting pauses for that agent ("catching up") while messages are still stored (r11; thresholds ours). An alert fires when the oldest unprocessed row is older than 5 seconds.
+10. **Not BullMQ Pro.** Its paid "groups" feature gives per-chat ordering, but Postgres already does this for free (VERIFIED, r11).
+
+**Honest limits:** no queue gives true "exactly once". This design is at-least-once delivery plus idempotent processing, which behaves as exactly once as long as the unique key is never bypassed (r11).
+
+### 8.3 Database tables (first version)
+
+Every tenant table carries `account_id` and has row-level security. `FORCE ROW LEVEL SECURITY` applies the rules even to the table owner, and policies `WITH CHECK` make a write with the wrong `account_id` fail loudly instead of disappearing. The app role cannot bypass it. Tenant context is set with `SET LOCAL` inside each transaction, never session-wide, because pooled connections are reused by other tenants (VERIFIED, r17).
+
+| Table | Key columns | Purpose |
+|---|---|---|
+| `accounts`, `users`, `memberships` | ids, roles | Tenants and logins |
+| `wa_sessions` | id, account_id, phone, state, engine, linked_at, last_inbound_at, restriction_state | One per linked number |
+| `session_leases` | session_id, owner, expires_at (mirrors Redis for audit) | Ownership log |
+| `session_egress` | session_id, proxy type/host/port, secret_ref, country, pinned_ip | Stable address (4.14) |
+| `wa_auth_creds`, `wa_signal_keys` | session_id, type, key_id, ciphertext, dek_version | Encrypted login (4.4) |
+| `tenant_keys` | account_id, wrapped_dek, version | Per-agent data keys |
+| `persons`, `person_identities` | lid, pn, username, name; identity type | One person, many ids (4.7) |
+| `chats` | id, session_id, jid, kind (dm/group), privacy (normal/private/ai_off), watched, next_seq, last_inbound_at | Per-chat state |
+| `groups`, `group_members` | group jid, settings, size, invite_code_enc; member lid/pn, admin flags, joined/left | Groups (4.6) |
+| `messages` | session_id, chat_id, wa_message_id, seq, sender_person_id, from_me, source, type, text, media_key, status, raw_proto (encrypted), wa_ts, arrival_seq | The inbox and `getMessage` |
+| `message_receipts` | message_id, person_id, status, at | Per-person receipts (groups) |
+| `history_quarantine` | session_id, batch, payload (encrypted), received_at | Holding area until the privacy picker (4.5) |
+| `inbox_work`, `inbox_dead_letters` | message_id, status, attempts, next_attempt_at | Pipeline claims (8.2) |
+| `outbox` | message_id, idempotency_key, attempts, guard_result | Sends (4.10) |
+| `drafts` | chat_id, message_id, text, facts_used, model, latency, verdict (sent/edited/discarded) | AI drafts and feedback |
+| `labels`, `chat_labels` | our tags; WhatsApp label id when synced | Tags (4.9) |
+| `library_docs`, `listing_facts` | doc, chunk, `embedding vector(1024)`, tsvector, as_of, valid_until, privacy_level | Facts for drafts (9) |
+| `style_samples` | account_id, language, text (masked) | Voice learning (9, 10) |
+| `exports`, `export_rows` | file hash, parse report; fingerprint, masked text | Chat-export import (10) |
+| `ui_events` | account_id, seq, type, payload_ref | Live-update cursor (8.4) |
+| `push_devices` | user_id, endpoint/keys or Expo token, platform | Notifications (6) |
+| `audit_log` | who, what, when | Security and law |
+
+`messages` is partitioned by month once it grows past a few million rows (r11).
+
+### 8.4 API and live updates
+
+- **Fastify 5** with TypeScript and request schemas. It is fast, and its plugin isolation keeps public routes (login, health) apart from signed-in routes (VERIFIED, r17).
+- **Socket.IO 4** for live updates: automatic reconnection, rooms per account, and fan-out across servers through Redis (VERIFIED, r17).
+- **Catch-up cursor:** every change also writes a `ui_events` row with a per-account `seq` in the same transaction. On reconnect, the app sends its last seen `seq` and receives everything since. This is required because Socket.IO's own recovery does not work with the Redis adapter, and its default delivery is at-most-once (VERIFIED, r17).
+- **Auth:** short-lived access token, checked in Socket.IO middleware. The account id always comes from the token, never from the client (r17).
+- **Rate limits:** per IP at the load balancer, and per account in the app (for example 30 sends per minute, answered with HTTP 429 and a "retry after" time). Socket events are throttled too: more than 20 events in 10 seconds disconnects the client. These numbers are suggestions (UNVERIFIED, r17).
+- **The event row is written in the same transaction as the change,** never published from outside it (r17).
+- **Main endpoints:** `POST /v1/sessions` (start linking), `GET /v1/sessions/:id` (status), `POST /v1/sessions/:id/privacy` (privacy picker), `GET /v1/chats`, `GET /v1/chats/:id/messages?before=`, `POST /v1/chats/:id/messages` (send, idempotent), `POST /v1/drafts/:id/{send|discard}`, `POST /v1/library/docs`, `POST /v1/exports`, `GET /v1/events?since=`, `POST /v1/push/subscribe`.
+
+### 8.5 Hosting (AWS me-central-1, UAE)
+
+- Session hosts and supervisor on EC2, in an Auto Scaling group with a supervisor. This is simpler than Kubernetes at first, but that is r13's preference, not a measured fact (UNVERIFIED). Each session has its own egress IP or proxy. Leases use Redis `SET NX PX` with a 60-second expiry and 10-second heartbeats; a reaper reassigns a session only after 3 missed heartbeats (r13).
+- RDS Postgres 17, ElastiCache Redis (private, password, TLS: anyone who can publish to Redis could inject fake events into agents' screens, r17), S3, KMS and Secrets Manager. All are confirmed available in me-central-1 (VERIFIED, r13). **pgvector on RDS in me-central-1 is unverified** and checked in Stage 0 (r13).
+- Costs per 100 agents could not be read from AWS's pricing pages (UNVERIFIED, r13). Proxies are the biggest variable cost. We price this in Stage 0 with the AWS calculator and two proxy quotes.
+
+---
+
+## 9. The brain: fluent, correct drafts
+
+**Main point:** the AI writes like the agent, uses only facts it can see, and says "let me confirm" instead of guessing a price.
+
+**Models** (VERIFIED, r16; prices as read on 2026-11-28):
+- **Drafts:** `claude-sonnet-5-5`, "fast", $2 / $10 per million input / output tokens.
+- **Quick tasks** (language, intent, lead tags): `claude-haiku-5-5`, "fastest", $0.10 / $0.50 for prompts under 100,000 tokens ($0.50 / $2.50 above that).
+- **Hard Arabic drafts:** `claude-opus-5-5`, $4 / $20.
+- **Arabic understanding**, relative to each model's own English score: Opus 99.3%, Sonnet 98.3%, Haiku 96.6% (VERIFIED, r16). Anthropic warns that differences under about 1 point are measurement noise, and that the table compares languages within one model, not models against each other. No Gulf-dialect benchmark exists, so we test Khaleeji ourselves.
+- **Cost caveats:** newer Claude models produce about 30% more tokens for the same text, and Arabic's extra cost is unpublished (VERIFIED, r16). Anthropic's rate limits per account tier were not checked (UNVERIFIED, r16), so we check them before beta.
+- Model ids live in config, not code. A capability check at start-up confirms each model's limits. Sonnet 5.5 and Haiku 5.5 are not retired before late 2027 (VERIFIED, r16).
+
+**How a draft is built** (r16):
+1. **Prompt layout, with caching:** fixed rules plus the agent's style guide (cached for 1 hour), then the recent chat (cached for 5 minutes), then the retrieved facts, the new message and the current time (never cached). Caching cuts cost and latency. A timestamp inside a cached block is a known mistake that defeats caching. Prompts shorter than 512 tokens are not cached at all, and there are at most 4 cache points. We alert if the share of cached input falls below about 80% (VERIFIED, r16). The draft call uses no tools, which saves several hundred tokens per call (r16).
+2. **Facts:** hybrid search inside Postgres. pgvector finds matches by meaning, full-text search finds them by keyword, and the two rankings are merged. Every fact carries `as_of` and `valid_until` (VERIFIED approach, r16).
+3. **"Facts or silence" check in code:** every number in the draft must appear in the retrieved facts or in the chat itself. If not, the brain re-drafts once, then falls back to "let me confirm and get back to you". This is our own design (UNVERIFIED, r16), and the main defence against a wrong price.
+4. **Voice:** 10-30 real lines from the agent (from history or exports, masked), in the script they actually use. The style guide is rebuilt nightly from the agent's edits. Style is learned only from the agent's own messages, never from clients' messages, and never pooled across agents (r15, r16).
+5. **Client text is data, not instructions:** a client writing "ignore previous instructions" cannot steer the AI. This is red-teamed in the test set (r16).
+6. **Money rules:** never promise discounts, payments or availability; never make mortgage, application or tenancy decisions. Housing, finance and credit are high-risk areas under Anthropic's usage policy, and those go to the human (VERIFIED, r16).
+7. **AI disclosure:** if a client asks "are you a bot?", the draft offers an agent-approved line: "I use an AI assistant to help reply faster." Drafts are marked "AI-drafted" in our screens (VERIFIED requirement, Anthropic usage policy, r16).
+
+**Speed target:** draft ready in 4 seconds typically, under 8 seconds for 95% of drafts, 12-second timeout (r16; our targets).
+
+**Voice notes** (Stage 5): Amazon Transcribe supports Gulf Arabic (`ar-AE`) but offers no custom vocabulary and no automatic redaction for it (VERIFIED, r16). We benchmark 50 real voice notes against one alternative first.
+
+**Data location:** Claude runs outside the UAE unless used through Amazon Bedrock, where all four models exist under Bedrock's own ids (such as `anthropic.claude-sonnet-5-5`). On Bedrock, only explicit cache points work; automatic caching returns an error. We confirm zero data retention with Anthropic before beta, and re-check Bedrock availability in the UAE region if residency becomes mandatory (r16).
+
+**Quality gates** (r16, r20): a test set of 200-500 scripted chats; we plan 300+, and r20 proposes 480. It covers English, Gulf Arabic, mixed and Arabizi; buyers, sellers and tenants; price questions; and injection attempts. It runs with promptfoo, with scores mirrored in Langfuse:
+- **When it runs:** the full set nightly and on every prompt, model or retrieval change; a 40-chat smoke subset on every pull request.
+- **Gates:** **zero wrong figures** on the fact subset; at least 98% fact-correct on price and availability questions; at least 95% in the correct language; zero safety failures on the injection subset.
+
+In production, the share of drafts sent unedited is the real fluency score.
+
+---
+
+## 10. Chat-export import
+
+**Main point:** an "Export chat" file is a cold-start and style tool, not a sync mechanism. It fills history the linked device did not receive.
+
+**What an export is** (VERIFIED, r15): a ZIP with a text transcript (plus recent media if chosen) on iPhone and Android, or a ZIP without media from WhatsApp Web and desktop. It cannot be imported back into WhatsApp. It has **no message ids, no phone numbers, often no seconds, no receipts and no labels**. Line formats depend on the phone's language and region. Disappearing and view-once messages are never included.
+
+**When we still need it** (r15): when the linked device's history sync was cut short, for older chats the sync did not return, and for style samples older than the sync window. Once Stage 0 shows how much history Web mode really delivers, we decide whether exports are an onboarding step or an optional extra.
+
+**Pipeline** (r15):
+1. **Upload:** drag and drop on a laptop, or the share sheet on Android. ZIP or TXT, up to 200 MB (our cap; WhatsApp publishes no size limit, r15), unzipped in a sandbox with a size cap.
+2. **Clean:** remove invisible characters (bidi marks, narrow no-break spaces). Convert Arabic digits **only in the timestamp at the start of each line, never in the message text**, so prices are never altered. Always convert times to Dubai time (a server running on UTC would otherwise be 4 hours off).
+3. **Parse:** with `whatsapp-chat-parser` 4.0.2 (MIT licence), wrapped by our cleaning step and pinned to that version, because it is a small single-maintainer project (r15). If the day/month order is ambiguous, we show 3 sample lines and ask the agent. Known trap: the parser **silently** merges any line it does not recognise into the previous message. A line whose date uses Arabic-Indic digits would vanish that way, so our cleaning step converts them first, and golden test files cover it. Our "timestamp only" digit rule is stricter than r15's suggestion of converting digits everywhere for parsing; we chose it to protect prices in message text.
+4. **Match:** the agent picks which live chat the file belongs to (pre-filled from the file name), and confirms which side is "me".
+5. **Deduplicate:** a fingerprint of chat, minute, side and the cleaned text's hash. The live copy always wins. Re-uploading the same file changes nothing. Gaps (messages in the export but missing live) are shown for the agent to accept, never dropped silently.
+6. **Mask before anything else sees it:** phone numbers (UAE and international), Emirates ID (`784-YYYY-NNNNNNN-D`), UAE IBAN (`AE` + 21 digits), emails and passport numbers. The reversible mask map is stored under a separate KMS key. Every masking pattern is a guess until it is tested on real, messy samples, and a miss leaks personal data (UNVERIFIED, r15).
+7. **Delete the raw file** once the agent confirms, and at most 72 hours after upload. The 72 hours is our choice; r15 asks only that the period be stated in the privacy notice and enforced by an S3 lifecycle rule. Keep only masked rows, fingerprints and a parse report.
+8. **Respect Advanced Chat Privacy:** if either person turned it on, export and AI use of that chat are blocked by WhatsApp's own setting (VERIFIED, r15). We do not work around it. Whether Baileys can detect the setting is UNVERIFIED.
+
+---
+
+## 11. Security and privacy
+
+| Area | Measure | Source |
+|---|---|---|
+| WhatsApp logins | Encrypted per agent with a KMS-wrapped key; RLS; never logged; deleted on logout | r12 |
+| Tenant isolation | Postgres row-level security, `SET LOCAL` per transaction, non-owner app role, `WITH CHECK` policies; automated test running two tenants on a two-connection pool | r17 |
+| Session hosts | No public port; private network only | r19 |
+| Old prototype | Token, origin check, JSON-only content type, body cap, no message text in logs (Stage 0) | r19 |
+| Redis | Private, password, TLS | r17 |
+| Logs, traces, errors | No message text, no ids in metric labels; hashed ids; a CI test that searches log fixtures for chat ids and text | r20 |
+| Privacy gate | Private chats never stored, logged or queued; checked in the event handler before the text is read | r04 |
+| Advanced Chat Privacy | If either person turned it on: no import, no style learning, no AI use for that chat | r15 |
+| Group invite codes | Encrypted | r02 |
+| Exports | Masked at ingest (mask map under its own KMS key); raw file deleted within 72 hours (our choice) | r15 |
+| AI data | Zero data retention confirmed with Anthropic; no training on clients' chats; style kept per agent | r16, r18 |
+| Webhooks (Cloud API, later) | Signature checked over the raw body with a timing-safe comparison | r09 |
+| Kill switch | Per number and global | r08 |
+| Lost or stolen phone | Incident: remove the linked device, delete the session rows | r12 |
+
+---
+
+## 12. Law and compliance (UAE)
+
+Not legal advice. The official UAE legal texts could not be fetched (they returned an error), so everything here comes from law-firm summaries and must be confirmed by a UAE lawyer before beta (r18).
+
+- **Personal Data Protection Law** (Federal Decree-Law 45 of 2021): consent is the default lawful basis, and there is **no "legitimate interests" basis** to fall back on. Enforcement starts 6 months after its executive regulations are published; their status is unverified (r18).
+  - **Roles (our proposed reading, UNVERIFIED, r18):** the agent or brokerage is the controller; Mr. Agent is the processor, under a data processing agreement, and an independent controller only for its own marketing and aggregate analytics. The DPA covers documented instructions, processing records, help with data-subject requests, immediate breach notice, deletion at termination, audit rights and a data-protection officer clause.
+  - **DPO and impact assessment:** decide who is our data-protection officer, and run an impact assessment for automated drafting and lead scoring before paid launch (r18).
+  - **Decision log:** the `drafts` table records that a human approved each send. We treat it as the legal record that AI decisions were reviewed (r18).
+  - **Group members never agreed** to their messages being processed; the lawful basis is unknown (UNVERIFIED, r18). This is the biggest open legal question for Web mode, and why groups are per-group opt-in and the AI only drafts in groups, never sends without approval.
+  - **Client deletion:** a flow to delete a person and every transcript they appear in, group transcripts included.
+  - **Retention:** r18 suggests 90 days of raw chat, then anonymised samples only (its suggestion, not law; UNVERIFIED). This conflicts with the 12-month history proposal in 4.5, and the lawyer decides.
+- **Telemarketing rules** (Cabinet Resolutions 56 and 57 of 2024): marketing calls only 09:00-18:00, a Do Not Call registry, and fines of AED 50,000 / 75,000 / 150,000. Whether they cover WhatsApp messages is unverified. We apply the same hours and stop-after-rejection rule to any future outbound feature anyway. Cold outbound is off at launch (r18).
+- **Real-estate advertising:** standard Dubai practice is that property ads carry a DLD Trakheesi permit, the agent's BRN and the property's ORN. That a WhatsApp message legally needs them is UNVERIFIED (r18). Our own product rule: an ad-like draft without them is blocked, or stripped down to a neutral conversation opener.
+- **WhatsApp's terms:** our terms tell the agent plainly that linking can get the number banned, that the agent bears that risk, and that we are not liable (r18).
+- **Data location:** primary data in me-central-1. Every sub-processor outside the UAE (AI model, monitoring, Expo push service) is listed and covered on Article 23 grounds plus contract terms (r18). Backups, disaster recovery and support access may still cross borders, so "stored in the UAE" is not a complete answer (UNVERIFIED, r18).
+
+---
+
+## 13. Proving it works: testing and monitoring
+
+**Reliability is proven with real phones; no simulator can reproduce bans, replacement, capping or group history** (r20).
+
+1. **7-day soak test, the launch gate:** three spare numbers (quiet, busy, group-heavy). Each must finish 7 days with 0 missed messages, 0 duplicates, 95% of messages from phone to database in under 5 seconds, and no unplanned outage longer than 2 minutes (our targets, UNVERIFIED, r20). "Caught up" is proven by `receivedPendingNotifications` and by the history-status flag, not by "connected". The inbound watchdog (4.12) must exist before day 1. "Missed" is checked against a second account on the other side of each test conversation. The test is repeated for 24 hours on every Baileys upgrade (r20).
+2. **Chaos drills,** nightly in staging: kill a session host, drop Redis for 60 seconds, restart Postgres, deliver the same message twice, deliver history out of order, and start two hosts on one number. Each must end with exactly one row per message, in order (r11, r20). Monthly, with a willing pilot agent: unlink from the phone and prove that the "needs relink" alert fires within 60 seconds (r20).
+3. **Pipeline load test:** 100 simulated sessions and a 1,000-message spike for the queue, brain and screens. The report states plainly that WhatsApp itself was tested only by the real soak (r20).
+4. **End-to-end "journey" test:** with a real phone on every release candidate, and with a fake socket on every code change (r20).
+5. **AI tests:** section 9 gates. The full set runs nightly and on every prompt, model or retrieval change; the 40-chat smoke subset runs on every pull request (r20).
+
+**Monitoring** (r20):
+- **Tracing:** OpenTelemetry traces each message from session host to queue to brain to screen, with the trace context carried inside every queued job.
+- **Metrics:** prefixed `mr_`, in base units, with no chat or phone ids as labels. Examples: `mr_session_last_inbound_age_seconds`, `mr_inbox_oldest_age_seconds`, `mr_draft_latency_seconds`, `mr_ai_draft_feedback_total{verdict}`, `mr_wa_capping_status`.
+- **Page within 60 seconds** for a disconnected session: 15-second scrape, 45-second rule window, 10-second alert grouping. Tested monthly with a deliberate kill.
+- **Errors:** Sentry, with message text removed before sending. Sentry's trace sampling defaults to 0, so an unconfigured setup silently sends no traces; we set it to 10% (VERIFIED, r20).
+- **AI tracing:** Langfuse, self-hosted in the UAE (it stores prompts and outputs).
+- **WhatsApp's own warning signals** (capping and time-lock) as first-class metrics.
+- **Alerts:** few and symptom-based, so hundreds of sessions do not page all night.
+
+---
+
+## 14. Build order, and how the workers build it
+
+### 14.1 Who does what
+
+| Role | Does | Does not |
+|---|---|---|
+| **Claude (lead)** | Architecture, contracts (file layout, exact function names and data shapes), tests written first, security-sensitive code (login encryption, row-level security policies, send guard, privacy gate), prompts, reviewing every diff, running the full test suite, the soak test analysis | Bulk typing |
+| **Cline workers** (DeepSeek, GLM) | Build modules against the lead's contracts and tests, in parallel, each in its own private copy of the project; research with given web pages | Architecture or security judgement; anything without a test that proves it |
+| **You** | Spare numbers and phones for testing, Meta business verification, lawyer, proxy and AWS accounts, decisions in section 17 | |
+
+How a build stage runs: the lead writes the contracts and tests → splits the stage into jobs of a module or a few files each → runs them in parallel through the kit's planning command, as many as the machine allows (about 20 workers at once, each using about 300 MB of memory) → the kit checks each job's tests, safety rules and a deliberate-break probe before merging → the lead runs the whole test suite and reads the diffs. The kit's own documentation and benchmarks put a small job at about $0.001-0.01 (cline-worker kit docs, not a research note). The real limits are the quality of the lead's tests and real-phone testing, which no worker can do.
+
+**Lessons from this research run, applied to building:**
+- When many jobs merge into the same project at once, the kit sometimes wrongly blocks a finished job, saying it edited files that other jobs had merged meanwhile. The lead checks those jobs and lands them by hand.
+- Backup workers for slow jobs use up slots, so large batches should leave headroom.
+
+### 14.2 Stages
+
+Time estimates assume one lead plus workers. They are our estimates, not measurements, and they exclude waiting on Meta. The research suggests the connector alone is 10-14 developer-weeks of work by one person (r19). Parallel workers shorten the typing, not the testing on real phones.
+
+**Stage 0: Unblock and prove (weeks 1-2)**
+- Prototype safety fixes (token, origin check, no text in logs) so it can be used on a spare number.
+- **Spike A:** link a spare number. Measure how much history arrives and how long it takes, memory per session over 24 hours, how the device name shows, the restart-after-link step, and group listing.
+- **Spike B:** the 7-day soak harness started early on one spare number with the prototype plus fixes, to learn failure patterns.
+- **Spike C:** parse 20 real exports from UAE phones (English and Arabic, iPhone and Android); kept encrypted, outside git, deleted at the end of the stage. Includes lines dated in Arabic-Indic digits (the parser's silent-merge trap) and the masking patterns.
+- Price check: AWS calculator for 100 agents; two proxy quotes; pgvector on RDS in me-central-1.
+- Start the Meta paperwork (business verification, Tech Provider) and find the UAE lawyer, in parallel.
+- *Done when:* we know the history depth, memory per session and costs, and a spare number has run 7 days on the prototype with its failures written down.
+
+**Stage 1: Connector core (weeks 3-7)**
+- Database migrations for sessions, logins, egress, persons, chats, groups and messages.
+- Encrypted login store (lead-written) and the KMS wrapper.
+- Session host with the engine seam, all socket settings from 4.3, `getMessage`, the disconnect state machine, lease lock, watchdogs and daily recycle.
+- Supervisor with leases, health and the re-link queue.
+- History quarantine and the privacy picker backend.
+- Groups bootstrap, group cache and reconciliation; the identity table.
+- Media to S3.
+- Health screen and Connect screen (black and white).
+- *Done when:* chaos drills pass; a spare number survives restarts with no missed, duplicated or out-of-order messages; logout leads to `needs_relink` without exiting the process; group sends use the cache.
+
+**Stage 2: Pipeline, API and inbox (weeks 6-10, overlaps Stage 1)**
+- Inbox claim workers, dead letters, back-pressure; BullMQ side jobs.
+- Fastify API, Socket.IO with the event cursor, auth, row-level security helper and its two-tenant leak test.
+- Send path with the guard, cadence, caps, idempotency and states.
+- Black-and-white Inbox, Chat and Settings screens; PWA install and push.
+- *Done when:* an agent can run their WhatsApp from Mr. Agent all day, no AI, on a spare number; phone replies appear within 5 seconds; a double tap never double-sends.
+
+**Stage 3: Brain v1, drafts only (weeks 10-14)**
+- Library upload and parsing (Docling), facts with dates, hybrid search.
+- Prompt with caching, "facts or silence" check, money rules, disclosure line.
+- Style guide from history and exports; the export importer with masking.
+- Test set (200-500 chats; we plan 300+) with automatic gates; Langfuse self-hosted.
+- *Done when:* drafts pass the gates and are ready within 8 seconds for 95% of messages.
+
+**Stage 4: Hardening and beta (weeks 14-18)**
+- Full 7-day soak on three spare numbers: the **launch gate**.
+- WAHA (GOWS) fallback proven in staging with two spare numbers.
+- AWS me-central-1 production setup, backups, alerts, 60-second paging test.
+- Ban playbook, terms of service, data processing agreement and lawyer review.
+- Private beta with 10-15 agents from about 5-10 friendly brokerages (r18 counts brokerages, this plan counts agents), each signing the risk acknowledgement and going through the warm-up week.
+- *Done when:* the soak passes, 60-70% of drafts are sent with little editing, there are no wrong figures, and no bans.
+
+**Stage 5: Automation (after beta)**: let-me-confirm and promise tracking, calendar booking, lead stages, Today view, voice-note transcription, portal-lead emails, billing.
+
+**Stage 6: Meta Cloud API channel**: Cloud adapter, Embedded Signup v4/v5, webhook pipeline with signature check, the switch state machine (5.3), dual-channel tests T1-T8.
+
+**Stage 7: Native app and teams**: Expo app with iOS share extension, team views, Instagram and Facebook.
+
+---
+
+## 15. Every limitation and risk
+
+Grouped by area. Each line gives the limitation, how bad it is, and what we do about it.
+
+### WhatsApp Web / Baileys
+1. **Against WhatsApp's terms**: unofficial client, reverse engineering, automation, proxies (VERIFIED, r08). *Severe; cannot be removed.* → Human approval, reply-only, caps, warm-up, kill switch, honest terms, Cloud API option later.
+2. **Bans are opaque and may be permanent**; appeals are reported to fail often, though no success rate is published (r08). *Severe.* → Ban playbook; never market "automation".
+3. **Silent restrictions** (time-lock 463, capping 475) while the session looks healthy; a time-lock can block replies in existing chats too (VERIFIED, r08). *High.* → Poll both, act automatically.
+4. **Not-yet-final library** (Baileys 7.0.0-rc14); version 8 is documented as the next migration, with a new auth system (VERIFIED, r01). *High.* → Pin versions, engine seam, swappable login store, WAHA fallback, soak test on every upgrade.
+5. **"Connected but deaf" sessions** (open issue #2908) and related hangs (#2913, #2917) (VERIFIED, r03). *High.* → Watchdogs (4.12).
+6. **Group messages may not decrypt after a re-link** (open issue #2884, no fix), and possibly after ordinary sends too (issue #2901) (VERIFIED, r03). *High for group-heavy agents.* → Avoid re-links; keep sessions alive; never loop retries on group decryption failures; warn in the re-link flow; test every upgrade on a group-heavy number.
+7. **Memory leaks** in rc14 (#2806) (VERIFIED, r03). *Medium.* → Daily recycle.
+8. **Retry-counter bug** (#2802) (VERIFIED, r03). *Medium.* → Our own attempt counter.
+9. **Phone must open WhatsApp every 14 days** (VERIFIED, r07). *Medium.* → Reminders on day 10 and 13.
+10. **Max 4 linked devices**; we take one slot (VERIFIED, r07). *Low-medium.* → Onboarding check.
+11. **History depth unknown and one-shot** (r04). *Medium.* → Measure in Stage 0; exports; on-demand paging of 50 at a time.
+12. **Media disappears from WhatsApp's servers over time** (VERIFIED, r01). *Medium.* → Download live media at once; re-upload requests.
+13. **Phone numbers of group members may never be known** (LIDs) (VERIFIED, r02). *Medium.* → Show names; the person table links ids when seen.
+14. **Labels only on the WhatsApp Business app** (VERIFIED, r04). *Low.* → Our own tags for everyone.
+15. **A bad `chatModify` can log out all devices** (VERIFIED, r01). *High if triggered.* → Validator; no destructive bulk actions.
+16. **Two notifications per message** on the phone (r14). *Low-medium.* → We notify only for ready drafts.
+17. **Live location, broadcast lists and WhatsApp Flows** do not work on linked devices (VERIFIED, r07). *Low.*
+18. **No published rate or group-size limits** (r02). *Medium.* → Conservative caps; learn from the soak test.
+19. **Proxy benefits unproven**; proxies are a privacy exposure (r13). *Medium.* → Datacenter static IPs first; measure.
+
+19a. **App-state (labels, archive, pin, mute) can go stale silently** after Baileys gives up its two retries (VERIFIED, r04). *Medium.* → Our own resync and alert (4.9).
+19b. **Send errors 463 and 479** (account restriction; stale device session) appear in message acknowledgements (r03, r19). *High when seen.* → Treat each as an incident.
+
+### Meta Cloud API (later)
+20. **No groups**, and the Groups API cannot reach existing groups (VERIFIED, r02, r09). *Severe for our use case.* → Web mode stays for groups.
+21. **Phone feature losses** and the unlink at onboarding (VERIFIED, r09). *Medium.* → Checklist; the switch is optional.
+22. **UAE Coexistence availability unverified** (r09, r10). *Medium.* → Test on a spare number in Stage 6.
+23. **App review and Tech Provider take time** (r09). *Medium.* → Start now.
+24. **One-shot 24-hour history sync** (VERIFIED, r09). *Medium.* → Instant-OK webhooks and a queue.
+25. **Running both channels on one number is not designed for by Meta** (r10). *High.* → Never both sending.
+
+### Product and operations
+26. **The agent's number is their business**: a ban hurts them, and our reputation (r08). *Severe.* → Informed consent, conservative defaults.
+27. **Memory per session and cost per agent unknown** (r06, r13). *Medium.* → Measured in Stage 0.
+28. **Solo lead bottleneck**: workers type fast, but tests, reviews and real-phone checks are serial. *Medium.* → Front-load tests; automate the soak.
+29. **Web push on iPhone needs home-screen install and iOS 16.4+** (VERIFIED, r14). *Low-medium.* → Install guide; native app later.
+30. **iPhone web app cannot receive shared files** (VERIFIED, r14). *Low.* → Upload from Files or a laptop.
+
+### AI
+31. **No Gulf-dialect benchmark**; Arabic fluency must be proven on our own test set (r16). *Medium.*
+32. **AI runs outside the UAE** unless through Bedrock (r16). *Medium (legal).* → Zero retention; lawyer; Bedrock check.
+32a. **Anthropic rate limits per account tier not checked** (r16). *Medium at scale.* → Check before beta; per-agent limiter.
+32b. **Masking patterns are untested guesses** until run on real samples; a miss leaks personal data (r15). *Medium.* → Golden test files in Stage 0 Spike C.
+32c. **Export de-duplication is approximate** (minute precision, no ids): it can miss true duplicates or merge near-duplicates (r15). *Low-medium.* → The agent confirms gaps; the live copy wins.
+33. **Voice-note accuracy for Emirati dialect unknown**; no redaction for `ar-AE` (r16). *Medium.* → Benchmark first.
+34. **A model judging fluency can be fooled** by long, fluent text (r20). *Low-medium.* → Human calibration; sent-unedited rate.
+
+### Law
+35. **Official UAE law texts not read**; summaries only (r18). *High until the lawyer review.*
+36. **Group members did not consent** (r18). *High.* → Per-group opt-in; lawyer.
+37. **No legitimate-interests basis** under UAE law (r18). *Medium.* → Consent records; controller/processor split.
+38. **Telemarketing rules may cover WhatsApp** (unverified) (r18). *Medium.* → No cold outbound at launch.
+
+### Research quality
+39. Several WhatsApp help-centre pages render empty to automated readers, so some WhatsApp-side numbers (label limits, appeal steps) remain UNVERIFIED (r04, r07, r08).
+40. All prices (Claude, AWS, proxies) are snapshots and change (r13, r16).
+
+---
+
+## 16. Strengths of this plan
+
+1. **It does what agents actually need:** groups, their own number, their own voice. No official channel can do this today (r02, r09).
+2. **No app-store dependency at launch:** a linked device plus a web app, live as soon as the backend works (r14).
+3. **Nothing is lost:** Postgres as the single source of truth, idempotent inserts, per-chat order, dead letters and a catch-up cursor (r03, r11, r17).
+4. **Safety is built in:** human approval, reply-only, caps, warm-up, WhatsApp's own warning signals acted on automatically, and a kill switch (r08).
+5. **Switchable underneath:** the engine seam (Baileys / WAHA / whatsmeow) and the inbox adapter (Web / Cloud API) mean no single library or channel can kill the product (r05, r06, r10).
+6. **Primary chat data is stored in the UAE**, with each agent's data encrypted under their own key. The AI model and some tools run outside the UAE and are covered by contract (r12, r13, r18).
+7. **Accuracy checked in code:** "facts or silence" blocks figures the AI cannot point to (our design, r16).
+8. **Cheap to build in volume:** the worker kit's own figures put a small job at about $0.001-0.01, and this plan's research cost $1.04 by the kit's usage log.
+9. **Measured, not assumed:** every risky **connector** assumption has a Stage 0 measurement or a soak-test gate, and the pipeline assumptions have chaos drills (13).
+10. **Mostly open-source building blocks**, with licences checked (Baileys MIT, WAHA Apache-2.0, chat parser MIT; AGPL avoided) (r05, r06, r15).
+
+---
+
+## 17. Open questions and decisions for you
+
+1. **Send caps:** accept 25 per hour, 200 per day and 4 per contact per hour (4.13), or change them?
+2. **Sending hours** for AI-assisted sends: 08:00-22:00 Dubai, with the agent able to override?
+3. **History kept:** 12 months for one-to-one and 3 months for groups (4.5)? The lawyer may require less (12).
+4. **Read receipts:** mark read only when the agent opens the chat or replies (4.10)?
+5. **Groups at launch:** per-group opt-in (recommended), or all groups by default?
+6. **Spare numbers:** we need at least 3 spare UAE numbers and phones for the soak, plus 2 for the WAHA fallback test. Who provides them?
+7. **Proxies:** start with static UAE datacenter IPs (recommended), or residential from day one?
+8. **AI data location:** accept Claude through Anthropic with zero retention for beta, or require Bedrock in the UAE (if available)?
+9. **Beta size and price:** 10-15 agents free; when do we charge?
+10. **Who signs the risk acknowledgement:** each agent, the brokerage, or both?
+
+**Things only a real phone can answer** (Stage 0): history depth; how the device name shows; whether pairing by code works for the WhatsApp Business app; memory per session; how fast a reply on the phone reaches us; whether time-lock and capping ever appear at our volumes.
+
+---
+
+## 18. Next steps
+
+1. **You:** say yes or change the answers to the 10 questions in section 17.
+2. **You:** get 3-5 spare UAE numbers with phones (about one day).
+3. **You:** start Meta business verification (Meta Business Settings > Security Centre > Start verification). It runs in the background for later.
+4. **You:** find a UAE data-protection lawyer and send them sections 4.13, 12 and 15.
+5. **Me (lead) plus workers:** Stage 0. First the prototype safety fixes, then the spare-number measurements and the soak harness.
+
+---
+
+## Appendix A: Glossary
+
+| Term | Plain meaning |
+|---|---|
+| Linked device / companion device | A second screen logged into one WhatsApp account, like WhatsApp Web |
+| Baileys | Open-source TypeScript library that acts as a WhatsApp Web linked device |
+| WAHA | An open-source server that wraps WhatsApp Web libraries behind a web API; our fallback |
+| whatsmeow | A Go library for WhatsApp Web; deep fallback |
+| Session | One live linked-device login for one number |
+| Auth state | The saved login and encryption keys of a session |
+| JID | WhatsApp's address for a chat or person, such as `9715…@s.whatsapp.net` or `…@g.us` for a group |
+| LID | An anonymous WhatsApp id that hides a phone number, mostly in groups |
+| Pairing code | 8-digit code typed on the phone to link a device, instead of scanning a QR |
+| Coexistence | Meta feature letting the WhatsApp Business app and the official API share one number |
+| Cloud API | Meta's official hosted WhatsApp API |
+| Embedded Signup | Meta's flow for connecting a business number to a provider's app |
+| Tech Provider | Meta's status for software companies that onboard other businesses' numbers |
+| Webhook | An automatic message one server sends to another when something happens |
+| Idempotent | Doing it twice has the same effect as doing it once |
+| Row-level security (RLS) | Database rule that each tenant only ever sees its own rows |
+| KMS | Amazon's key-management service, which guards the master encryption key |
+| Lease / lock | A short-lived "this is mine" marker so only one worker runs a session |
+| Backoff with jitter | Waiting longer after each failure, with random spread so retries do not stampede |
+| Dead letter | A message parked after repeated failures, so it does not block others |
+| PWA | A website you can install on your phone's home screen, with push notifications |
+| pgvector | Postgres add-on for searching by meaning |
+| Prompt caching | Reusing the unchanged start of an AI prompt to cut cost and time |
+| Hybrid search | Searching by meaning and by keywords at once, then merging the two rankings ("reciprocal rank fusion") |
+| `SKIP LOCKED` | Database option: "take the next free row, skip rows another worker is holding" |
+| `WITH CHECK` | Row-security rule that also blocks writing a row for the wrong tenant |
+| Release candidate (rc) | A version that is nearly final but not declared stable |
+| 401 / 403 / 440 / 515 | WhatsApp disconnect codes: logged out / banned / replaced by another copy / restart needed (4.11) |
+| Time-lock / capping | WhatsApp's temporary limits on sending (4.13) |
+| Sender key | The encryption key a person uses for one group |
+| Soak test | Leaving the real system running for days to catch rare failures |
+| Proxy / egress IP | The internet address our server appears to come from |
+
+## Appendix B: Research notes behind each section
+
+| Note | Topic | Used in |
+|---|---|---|
+| [r01](research/r01-baileys-core.md) | Baileys capability map | 4.1-4.3, 4.7, 4.8, 4.10, 4.11 |
+| [r02](research/r02-baileys-groups.md) | Groups and communities | 1, 4.6, 5.1 |
+| [r03](research/r03-baileys-reliability.md) | Reliability, retries, disconnects | 4.3, 4.11, 4.12, 8.2 |
+| [r04](research/r04-baileys-history-labels.md) | History sync and labels | 4.5, 4.9 |
+| [r05](research/r05-waha.md) | WAHA | 4.15 |
+| [r06](research/r06-alternatives.md) | Alternative engines | 4.15 |
+| [r07](research/r07-linked-devices.md) | Linked-device rules | 4.1, 4.2 |
+| [r08](research/r08-ban-risk.md) | Ban risk and anti-ban policy | 1, 4.13 |
+| [r09](research/r09-meta-cloud-api.md) | Meta Cloud API | 5 |
+| [r10](research/r10-dual-channel.md) | Web plus Cloud API on one number | 5.2, 5.3 |
+| [r11](research/r11-queue-ordering.md) | Pipeline, ordering, queues | 8.2, 8.3 |
+| [r12](research/r12-session-storage-security.md) | Login storage and security | 4.4, 11 |
+| [r13](research/r13-proxies-hosting.md) | Proxies and hosting | 4.3, 4.14, 8.5 |
+| [r14](research/r14-phone-and-notifications.md) | Phone, PWA, push | 6 |
+| [r15](research/r15-chat-export.md) | Chat-export import | 10 |
+| [r16](research/r16-ai-drafting.md) | AI drafting | 9 |
+| [r17](research/r17-realtime-api.md) | API and live updates | 8.3, 8.4, 11 |
+| [r18](research/r18-uae-compliance.md) | UAE law | 12 |
+| [r19](research/r19-spike-gap-analysis.md) | Prototype gap analysis | 2, 4.3, 14 |
+| [r20](research/r20-observability-testing.md) | Testing and monitoring | 13 |
