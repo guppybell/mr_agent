@@ -1,0 +1,12 @@
+{
+  "name": "@mr-agent/waha-adapter",
+  "private": true,
+  "type": "module",
+  "description": "WahaEngine: the ChannelAdapter fallback over WAHA's HTTP API (GOWS engine), plan 4.15.",
+  "scripts": { "test": "vitest run", "typecheck": "tsc -p ." },
+  "exports": { ".": "./src/index.ts" },
+  "dependencies": {
+    "@mr-agent/core": "workspace:*",
+    "@mr-agent/shared": "workspace:*"
+  }
+}
