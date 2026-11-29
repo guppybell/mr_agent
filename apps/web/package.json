@@ -1,0 +1,33 @@
+{
+  "name": "@mr-agent/web",
+  "private": true,
+  "type": "module",
+  "description": "Mr. Agent screens: Next.js app + PWA, plain black and white (decision D3).",
+  "exports": { ".": "./src/lib/api.ts" },
+  "scripts": {
+    "dev": "next dev -p 3000",
+    "dev:mock": "cross-env NEXT_PUBLIC_API_URL=http://localhost:4001 next dev -p 3000",
+    "mock": "tsx mock/server.ts",
+    "build": "next build",
+    "start": "next start -p 3000",
+    "typecheck": "tsc -p .",
+    "e2e": "playwright test"
+  },
+  "dependencies": {
+    "@mr-agent/shared": "workspace:*",
+    "next": "15.5.29",
+    "react": "19.1.1",
+    "react-dom": "19.1.1",
+    "socket.io-client": "4.8.1"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.62.0",
+    "@types/node": "^22.20.7",
+    "@types/react": "19.1.13",
+    "@types/react-dom": "19.1.9",
+    "cross-env": "10.0.0",
+    "socket.io": "4.8.1",
+    "tsx": "^4.20.6",
+    "typescript": "^5.9.3"
+  }
+}
