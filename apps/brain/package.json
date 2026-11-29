@@ -1,0 +1,22 @@
+{
+  "name": "@mr-agent/brain-service",
+  "private": true,
+  "type": "module",
+  "description": "Internal HTTP service: POST /internal/drafts.",
+  "scripts": {
+    "start": "tsx src/main.ts",
+    "test": "vitest run",
+    "typecheck": "tsc -p ."
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@mr-agent/brain": "workspace:*",
+    "@mr-agent/db": "workspace:*",
+    "@mr-agent/shared": "workspace:*"
+  },
+  "devDependencies": {
+    "tsx": "^4.23.15"
+  }
+}
