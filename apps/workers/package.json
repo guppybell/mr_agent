@@ -1,0 +1,29 @@
+{
+  "name": "@mr-agent/workers",
+  "private": true,
+  "type": "module",
+  "description": "Pipeline workers: inbox claiming, side jobs (BullMQ), push notifications, dead-letter replay.",
+  "scripts": {
+    "dev": "tsx src/main.ts",
+    "replay": "tsx src/cli/replay.ts",
+    "test": "vitest run",
+    "typecheck": "tsc -p ."
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@mr-agent/core": "workspace:*",
+    "@mr-agent/db": "workspace:*",
+    "@mr-agent/shared": "workspace:*",
+    "bullmq": "^6.7.10",
+    "ioredis": "^6.1.0",
+    "pg": "^8.23.1",
+    "web-push": "^4.0.0"
+  },
+  "devDependencies": {
+    "@types/pg": "^8.23.1",
+    "@types/web-push": "^3.6.4",
+    "tsx": "^4.23.15"
+  }
+}
