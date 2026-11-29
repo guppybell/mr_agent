@@ -162,6 +162,8 @@ export interface SwitchSnapshot {
   historyDeclined: boolean;
   verified: boolean;
   syncDeadlineMissed: boolean;
+  /** the Web socket closed while switching: the old Web login is dead and must never be reused */
+  webUnlinked: boolean;
   /** last account_update reason that sent us back to web (e.g. PRIMARY_INACTIVITY), for the banner */
   lastRemovalReason: string | null;
 }
