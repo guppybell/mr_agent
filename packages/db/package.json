@@ -1,0 +1,7 @@
+{
+  "name": "@mr-agent/db",
+  "private": true,
+  "type": "module",
+  "description": "Postgres migrations, tenant transactions (row-level security) and the message pipeline queries.",
+  "scripts": { "test": "vitest run", "typecheck": "tsc -p ." }
+}

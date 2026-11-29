@@ -24,7 +24,7 @@ if (!existsSync(resolve(local, 'vitest'))) {
 const run = (args) => spawnSync(process.execPath, args, { cwd: root, stdio: 'inherit' }).status ?? 1;
 const tests = process.argv.slice(2);
 let code = run([resolve(local, 'vitest/vitest.mjs'), 'run', ...tests]);
-for (const project of ['packages/core']) {
+for (const project of ['packages/core', 'packages/db', 'packages/shared'].filter(p => existsSync(resolve(root, p, 'tsconfig.json')))) {
   if (code === 0) code = run([resolve(local, 'typescript/bin/tsc'), '-p', project]);
 }
 process.exit(code);
