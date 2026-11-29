@@ -92,23 +92,20 @@ function matchHeader(norm: string): Header | null {
 }
 
 function detectOrder(headers: Header[], override?: 'DMY' | 'MDY'): DateOrder {
-  let ymd = false;
+  // A 4-digit first field is year-first on that line alone (toTs handles it per line); the file's
+  // order is YMD only when every header is year-first. Day/month order is detected over the rest.
   let dmy = false;
   let mdy = false;
+  let other = 0;
   for (const h of headers) {
-    const yf = h.fields[0].length === 4;
-    // A 4-digit year is always the first field in the year-first form.
-    const has4 = h.fields[0].length === 4;
-    if (yf || has4) {
-      ymd = true;
-      continue;
-    }
+    if (h.fields[0].length === 4) continue;
+    other++;
     const a = parseInt(h.fields[0], 10);
     const b = parseInt(h.fields[1], 10);
     if (a > 12) dmy = true;
     if (b > 12) mdy = true;
   }
-  if (ymd) return 'YMD';
+  if (headers.length > 0 && other === 0) return 'YMD';
   if (dmy && !mdy) return 'DMY';
   if (mdy && !dmy) return 'MDY';
   return override ?? 'DMY';
@@ -118,7 +115,8 @@ function pad2(n: number): string {
   return n < 10 ? '0' + n : String(n);
 }
 
-function toTs(fields: [string, string, string], order: DateOrder, h: Header): string {
+function toTs(fields: [string, string, string], fileOrder: DateOrder, h: Header): string {
+  const order: DateOrder = fields[0].length === 4 ? 'YMD' : fileOrder === 'YMD' ? 'DMY' : fileOrder;
   let y: number;
   let mo: number;
   let d: number;
