@@ -1,0 +1,27 @@
+{
+  "name": "@mr-agent/wa-session-host",
+  "private": true,
+  "type": "module",
+  "description": "Runs one WhatsApp session per process: privacy gate, quarantine, ingest, outbox sends, watchdogs.",
+  "scripts": {
+    "start": "tsx src/main.ts",
+    "test": "vitest run",
+    "typecheck": "tsc -p ."
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@aws-sdk/client-s3": "^3.1176.0",
+    "@mr-agent/core": "workspace:*",
+    "@mr-agent/db": "workspace:*",
+    "@mr-agent/shared": "workspace:*",
+    "@mr-agent/wa-engine": "workspace:*",
+    "pg": "^8.23.1",
+    "redis": "^6.4.0"
+  },
+  "devDependencies": {
+    "@types/pg": "^8.23.1",
+    "tsx": "^4.23.15"
+  }
+}
