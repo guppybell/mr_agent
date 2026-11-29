@@ -85,6 +85,8 @@ The plan's research holds up well. Nearly every Baileys issue number, WhatsApp r
 
 ### P1 (Decision) Launch the beta as "read, draft, and send from your phone"; turn on sending from Mr. Agent later
 
+> **Owner's decision, 2026-11-29: not taken.** Mr. Agent sends replies itself from launch (plan D7), and agents choose per chat between Approve mode and Autopilot (plan D8). The ban and accuracy risks this proposal aimed to reduce are handled instead by the autopilot gate, pacing, the number's own volume pattern, warning-signal switch-offs and the two-level kill switch (plan 4.10, 4.13, 9).
+
 **Reviewers:** Baileys operator, product advisor, lawyer, agent.
 
 **Why:**
