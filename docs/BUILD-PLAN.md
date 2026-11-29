@@ -1,8 +1,8 @@
-# Mr. Agent: Build Plan v4.2
+# Mr. Agent: Build Plan v4.3
 
 **Launch channel: WhatsApp Web (linked device). Meta Cloud API added later. Plain black-and-white screens. Backend first.**
 
-Written 2026-11-28; v4.1 (2026-11-29) applied the corrections and gap fixes from [PLAN-REVIEW.md](PLAN-REVIEW.md). That review was written from eight reviewer viewpoints and backed by 6 worker jobs that re-checked load-bearing facts against original sources. Strategic choices the review raised are listed as decisions in section 17. v4.2 (2026-11-29) records two owner decisions: Mr. Agent sends replies itself (D7), and agents choose Approve mode or Autopilot per chat (D8). This file replaces plan v3; v1-v3 are in git history (`bf344cd`, `f965c2d`, `a903b38`). Every factual claim in this plan comes from one of 20 research notes in [`docs/research/`](research/). Cline workers (DeepSeek and GLM through the cline-worker kit) wrote those notes and checked them for sources. Each claim in the notes is marked **VERIFIED** (read in a named source) or **UNVERIFIED** (inference, memory, or a number nobody publishes). This plan keeps the same honesty: where we are guessing, it says so. Four worker fact-checkers then checked this plan against the notes. They confirmed 238 claims and raised about 70 issues, and the high and medium ones are fixed in this version. Their reports are in [`docs/research/reviews/`](research/reviews/).
+Written 2026-11-28; v4.1 (2026-11-29) applied the corrections and gap fixes from [PLAN-REVIEW.md](PLAN-REVIEW.md). That review was written from eight reviewer viewpoints and backed by 6 worker jobs that re-checked load-bearing facts against original sources. Strategic choices the review raised are listed as decisions in section 17. v4.2 (2026-11-29) records two owner decisions: Mr. Agent sends replies itself (D7), and agents choose Approve mode or Autopilot per chat (D8). v4.3 (2026-11-29) records that autopilot is allowed in groups from launch (D9), with stricter group rules (4.6). This file replaces plan v3; v1-v3 are in git history (`bf344cd`, `f965c2d`, `a903b38`). Every factual claim in this plan comes from one of 20 research notes in [`docs/research/`](research/). Cline workers (DeepSeek and GLM through the cline-worker kit) wrote those notes and checked them for sources. Each claim in the notes is marked **VERIFIED** (read in a named source) or **UNVERIFIED** (inference, memory, or a number nobody publishes). This plan keeps the same honesty: where we are guessing, it says so. Four worker fact-checkers then checked this plan against the notes. They confirmed 238 claims and raised about 70 issues, and the high and medium ones are fixed in this version. Their reports are in [`docs/research/reviews/`](research/reviews/).
 
 Nothing in this plan is built yet, except the items listed in section 2.
 
@@ -86,6 +86,7 @@ The prototype covers about 5 of the roughly 22 capabilities a production connect
 | D6 | Agents upload WhatsApp "Export chat" files to bring in older history | 2026-11-27 |
 | D7 | **Mr. Agent sends replies itself, from launch. Sending is automated; there is no "send from your phone" step.** The review's proposal to keep the beta read-only (send from the phone) was rejected. | 2026-11-29 |
 | D8 | **Two reply modes; the agent chooses, per chat and as a default.** **Approve mode:** the AI drafts, the agent taps Approve once, and Mr. Agent sends. **Autopilot:** the AI replies on its own. Both modes keep the same protections: no commitments on money or contracts (those get a "let me confirm" reply and go to the agent), no figure the AI can't back with a fact, the number's sending limits, and AI disclosure (4.10, 9). | 2026-11-29 |
+| D9 | **Autopilot is allowed in groups from launch.** Each group is switched on separately, and group autopilot follows the stricter group rules in 4.6. The plan had recommended waiting until after the beta; that was not taken. | 2026-11-29 |
 
 ### 3.2 Recommended (this plan assumes them unless you say otherwise)
 
@@ -95,7 +96,7 @@ The prototype covers about 5 of the roughly 22 capabilities a production connect
 | R2 | **Reply-only**: we only send in chats where the client wrote in the last 30 days. Cold outreach is refused in code. | Cold messages are the main ban trigger | r08 |
 | R3 | **Baileys in our own TypeScript service** as the engine, with a seam so we can switch to WAHA (GOWS engine) or whatsmeow | Typed, in-process, no extra network hop; fallback exists | r05, r06 |
 | R4 | **Linking by 8-digit pairing code** by default, QR as fallback | Easier on a phone | r01, r06 |
-| R5 | **Groups on, but per-group opt-in.** The agent ticks which groups Mr. Agent watches. **Groups stay in Approve mode at launch** (no autopilot in groups; decision Q18 can revisit it) | Groups are the reason for Web mode; a group message is seen by many people at once, so it is the riskiest place for an unchecked reply; group members never agreed to our product (legal) | r02, r18 |
+| R5 | **Groups on, but per-group opt-in.** The agent ticks which groups Mr. Agent watches. Autopilot in a group is a second, separate switch (D9), off until the agent turns it on, and follows the group rules in 4.6 | Groups are the reason for Web mode; a group message is seen by many people at once, so it is the riskiest place for an unchecked reply; group members never agreed to our product (legal) | r02, r18 |
 | R6 | **Postgres is the system of record** for messages, with a per-chat sequence number. Redis is only for speed. | Never lose, duplicate or reorder a message | r03, r11 |
 | R7 | **Fastify 5 + Socket.IO 4** for the API and live updates | Fast, simple, reconnection built in | r17 |
 | R8 | **Claude Sonnet 5.5 for drafts**, Haiku 5.5 for quick classification, Opus 5.5 for hard Arabic drafts | Speed, Arabic quality, cost | r16 |
@@ -106,7 +107,6 @@ The prototype covers about 5 of the roughly 22 capabilities a production connect
 
 ### 3.3 Open (yours to decide; section 17 has the full list)
 
-- Whether groups may ever use autopilot (Q18).
 - Send limits per number: within the agent's own normal sending pattern, under a hard ceiling. Our default ceiling of 25 per hour and 200 per day is our own caution; WAHA does not publish those numbers.
 - How much history to keep (we propose 12 months for one-to-one chats, 3 months for groups).
 - Whether to mark messages as read automatically (we propose: only when the agent opens the chat or replies).
@@ -256,7 +256,14 @@ Groups are the reason we launch on WhatsApp Web, so they get first-class treatme
 2. **Bootstrap once, then follow events:** after catch-up, call `groupFetchAllParticipating()` once and store everything, then update from events. Never call it in a loop. A **daily reconciliation** repeats the call and compares, because there is no reliable event for "the agent was removed from a group" (UNVERIFIED, r02).
 3. **Group cache:** the `cachedGroupMetadata` setting points to a Redis cache with 5-minute expiry, refreshed on every group event, on new groups and after the bootstrap call. Without it, every group send re-fetches the member list, which the Baileys docs name as a cause of rate limits and bans (VERIFIED, r01, r02, r03). The cost is up to 5 minutes of staleness (UNVERIFIED, r02).
 4. **Per-group opt-in:** the agent ticks which groups Mr. Agent watches. Unticked groups are mirrored for the inbox only if the agent wants, and the AI never reads them.
-5. **AI in groups:** the AI **drafts only when the agent is mentioned or a message clearly asks the agent something**. At launch, groups are always in **Approve mode**, with no autopilot (R5; decision Q18 can revisit this). Group sends are the highest-risk action, because many people see them at once.
+5. **AI in groups:** the AI **drafts only when the agent is mentioned or a message clearly asks the agent something**. Each group starts in Approve mode. **Autopilot is allowed in groups from launch (D9)**, switched on per group, under stricter rules than one-to-one chats, because a group reply is seen by many people at once:
+   - **Only answers, never starts:** autopilot replies only to a message that mentions the agent or asks them something directly, always as a quoted reply to that message. It never posts first, never mentions everyone, and never answers a general post nobody addressed to the agent.
+   - **No private details in public:** it never repeats anything from the agent's one-to-one chats, another group, or a client's personal details. Prices and availability come only from the agent's listing facts.
+   - **Tighter limits:** at most one autopilot reply per group every 30 minutes and 5 per group per day (our caution, UNVERIFIED); anything beyond that waits for the agent's approval.
+   - **Disclosure on every group reply:** members come and go, so every autopilot message in a group carries the AI line, not only the first one.
+   - **No AI-to-AI loops:** autopilot never answers a message that carries another assistant's AI line, or a sender it has already answered twice in the last hour. Two agents using Mr. Agent in the same group could otherwise keep replying to each other.
+   - **Large groups need a second confirmation:** switching autopilot on in a group of more than 100 members asks the agent to confirm, showing the member count.
+   - **Switch-off signals:** if a member complains about a bot or asks it to stop, or an admin deletes the agent's message, autopilot turns off in that group and tells the agent.
 6. **Announcement-only groups:** if only admins can post and the agent is not an admin, the screen shows the group as read-only (VERIFIED field `announce`, r02).
 7. **Group send pacing:** at most one send per group every 3-5 seconds, and a cap on AI-assisted group replies per hour (numbers UNVERIFIED; WhatsApp publishes none, r02). All group sending pauses when WhatsApp's restriction signals appear (the reach-out time-lock or message capping, section 4.13) (r02).
 8. **Invite codes are secrets:** stored encrypted and never logged (VERIFIED field `inviteCode`, r02).
@@ -300,7 +307,7 @@ There are two ways a reply starts (D8), and both end in the same send path below
 **Approve mode:** the agent taps **Approve** (or edits, then approves). That starts step 1.
 
 **Autopilot:** no tap. When the AI has a draft for a chat set to autopilot, the brain runs an **autopilot gate** (9) before anything is queued.
-- **Passes**, when all of these hold: routine content; every figure backed by a fact ("facts or silence"); nothing about money, discounts, payments, contracts or commitments; the client hasn't asked for the agent personally; the chat is one-to-one; language and tone checks pass. The reply is queued exactly as if the agent had approved it, marked "sent by autopilot".
+- **Passes**, when all of these hold: routine content; every figure backed by a fact ("facts or silence"); nothing about money, discounts, payments, contracts or commitments; the client hasn't asked for the agent personally; the chat is one-to-one, or a group with autopilot switched on that also passes the group rules (4.6); language and tone checks pass. The reply is queued exactly as if the agent had approved it, marked "sent by autopilot".
 - **Fails:** nothing is sent automatically. If the client is waiting on something the AI must not decide, autopilot sends a short holding reply ("let me check and get back to you shortly"), records a promise, and alerts the agent with the draft ready to approve. Holding replies are capped at one per chat per hour, so a client never gets a string of them.
 - **Human pace:** autopilot replies wait a random 1-4 minutes before going out, never instantly (our heuristic, UNVERIFIED). Outside 08:00-22:00 Dubai time they wait for the morning, unless the agent turns on night replies.
 - **Human wins:** if the agent writes in a chat themselves (in Mr. Agent or on the phone), autopilot pauses in that chat for 2 hours (the agent can change this), so the AI never talks over the agent.
@@ -727,7 +734,7 @@ Everything below is our estimate from verified prices. Real figures come from me
 **Quality gates** (r16, r20): a test set of 200-500 scripted chats; we plan 300+, and r20 proposes 480. It covers English, Gulf Arabic, mixed and Arabizi; buyers, sellers and tenants; price questions; and injection attempts. It runs with promptfoo, with scores mirrored in Langfuse:
 - **When it runs:** the full set nightly and on every prompt, model or retrieval change; a 40-chat smoke subset on every pull request.
 - **Gates:** **zero wrong figures** on the fact subset; at least 98% fact-correct on price and availability questions; at least 95% in the correct language; zero safety failures on the injection subset.
-- **Autopilot gate tests:** a separate set of at least 200 client messages, labelled by hand as routine or not, including tricky ones (a discount request phrased politely, a deadline in Arabic, an angry complaint). Merging is blocked unless the gate auto-sends **zero** money, commitment, complaint or "wants the agent" messages. We accept that it will hold some routine ones; a held routine message costs a tap, a wrongly sent one costs trust.
+- **Autopilot gate tests:** a separate set of at least 200 client messages, labelled by hand as routine or not, including tricky ones (a discount request phrased politely, a deadline in Arabic, an angry complaint; group cases such as a message meant for another broker, another assistant's AI-marked reply, and a public post asking for a price). Merging is blocked unless the gate auto-sends **zero** money, commitment, complaint or "wants the agent" messages. We accept that it will hold some routine ones; a held routine message costs a tap, a wrongly sent one costs trust.
 
 **Where the test chats come from:** they don't exist yet. We plan about a week: Claude generates candidate conversations from real listing data, 2-3 agents correct them, and consented beta chats are added later (review P9).
 
@@ -796,7 +803,7 @@ Not legal advice. The official UAE legal texts could not be fetched (they return
     - Does replying to clients automatically count as automated processing that clients may object to under the PDPL?
     - Is the disclosure line enough, or is a fuller notice needed?
     - Do the telemarketing rules reach automated WhatsApp replies? Autopilot only ever replies, never starts a conversation, which keeps it far from telemarketing, but that is our reading (UNVERIFIED).
-  - **Group members never agreed** to their messages being processed; the lawful basis is unknown (UNVERIFIED, r18). This is the biggest open legal question for Web mode, and why groups are per-group opt-in and the AI only drafts in groups, never sends without approval.
+  - **Group members never agreed** to their messages being processed; the lawful basis is unknown (UNVERIFIED, r18). This is the biggest open legal question for Web mode, and why groups are per-group opt-in and group autopilot is a separate per-group switch with stricter rules (4.6, D9). New lawyer question: does replying automatically in a group, to people who never agreed to Mr. Agent, need anything beyond the disclosure line?
   - **Client deletion:** a flow to delete a person and every transcript they appear in, group transcripts included.
   - **Retention:** r18 suggests 90 days of raw chat, then anonymised samples only (its suggestion, not law; UNVERIFIED). This conflicts with the 12-month history proposal in 4.5, and the lawyer decides.
 - **Telemarketing rules** (Cabinet Resolutions 56 and 57 of 2024): marketing calls only 09:00-18:00, a Do Not Call registry, and fines of AED 50,000 / 75,000 / 150,000. Whether they cover WhatsApp messages is unverified. We apply the same hours and stop-after-rejection rule to any future outbound feature anyway. Cold outbound is off at launch (r18).
@@ -915,7 +922,7 @@ Time estimates assume one lead plus workers. They are our estimates, not measure
 **Stage 3: Brain v1, drafts only (weeks 10-14)**
 - Library upload and parsing (Docling, as a small Python service), facts with dates, hybrid search; choose the embedding model (9).
 - Prompt with caching, explicit effort and thinking settings, refusal handling, structured outputs for tags, the Haiku "draft needed?" step, draft timing (wait for the client to finish), "facts or silence" check, money rules, disclosure line.
-- **Autopilot (D8):** the autopilot gate, holding replies and the `promises` task list, human-pace timing, "human wins" pauses, the activity log with delete-for-everyone, the two-level kill switch, and the autopilot gate test set. This is roughly 1-2 extra weeks (our guess), because the "let me confirm" protocol moves from Stage 5 into the beta.
+- **Autopilot (D8):** the autopilot gate, holding replies and the `promises` task list, human-pace timing, "human wins" pauses, the activity log with delete-for-everyone, the two-level kill switch, the group autopilot rules (4.6, D9: quoted replies only, group limits, AI-to-AI loop guard, switch-off signals), and the autopilot gate test set. This is roughly 1-2 extra weeks (our guess), because the "let me confirm" protocol moves from Stage 5 into the beta.
 - The brain works against both the Claude API and Bedrock (9).
 - About one week to build the first test chats with 2-3 agents.
 - Style guide from history and exports; the export importer with masking.
@@ -932,7 +939,7 @@ Time estimates assume one lead plus workers. They are our estimates, not measure
 - *Done when:* the soak passes, 60-70% of drafts are sent with little editing, there are no wrong figures (sent by a person or by autopilot), the autopilot gate has sent no money or commitment message, and there are no bans.
 - Rough timing with autopilot in the beta: Stage 3 runs to about week 15-16, and the beta setup to about weeks 16-20 (our guess; it was 14-18).
 
-**Stage 5: More automation (after beta)**: calendar booking (autopilot can offer and book viewing slots), lead stages, Today view, voice-note transcription, portal-lead emails, billing, and the decision on autopilot in groups (Q18). Let-me-confirm and promise tracking moved into the beta with autopilot.
+**Stage 5: More automation (after beta)**: calendar booking (autopilot can offer and book viewing slots), lead stages, Today view, voice-note transcription, portal-lead emails, billing. Let-me-confirm and promise tracking moved into the beta with autopilot.
 
 **Stage 6: Meta Cloud API channel**: Cloud adapter, Embedded Signup v4/v5, webhook pipeline with signature check, the switch state machine (5.3), dual-channel tests T1-T8.
 
@@ -949,6 +956,7 @@ Grouped by area. Each line gives the limitation, how bad it is, and what we do a
 1a. **Autopilot raises the ban risk** (D8): WhatsApp's terms forbid automated messaging, and 5-10 spam reports can get a number banned (VERIFIED, review F3). *High.* → Autopilot only replies, never starts conversations; human pace; the number's normal volume; per-chat opt-in after two weeks; it switches off on any warning signal (4.13).
 1b. **A wrong or overstepping answer can reach a client with no one checking** (autopilot). *High.* → The autopilot gate (9): only routine messages, "facts or silence", never money or commitments; the gate test must show zero wrongly auto-sent messages; daily hand review during beta; switch-off rule (Q13).
 1c. **AI disclosure in autopilot** (Anthropic usage policy, r16). *Medium.* → A built-in disclosure line agents cannot turn off; exact wording checked with the lawyer.
+1d. **Autopilot in groups** (D9): a wrong or awkward reply is seen by many people at once, and two agents' assistants could answer each other. *High.* → Separate per-group switch, replies only when addressed, group limits, disclosure on every group reply, AI-to-AI loop guard, switch-off on complaints (4.6); group cases in the gate test set.
 2. **Bans are opaque and may be permanent**; appeals are reported to fail often, though no success rate is published (r08). *Severe.* → Ban playbook; never market "automation".
 3. **Silent restrictions** (time-lock 463, capping 475) while the session looks healthy; a time-lock can block replies in existing chats too (VERIFIED, r08). *High.* → Poll both, act automatically.
 4. **Not-yet-final library** (Baileys 7.0.0-rc14); version 8 is documented as the next migration, with a new auth system (VERIFIED, r01). *High.* → Pin versions, engine seam, swappable login store, WAHA fallback, soak test on every upgrade.
@@ -1056,7 +1064,7 @@ Grouped by area. Each line gives the limitation, how bad it is, and what we do a
 15. **Where drafting runs.** Recommended: build for both the Claude API and Amazon Bedrock. Use **Bedrock in-region in the UAE** if the console confirms it for our models and the lawyer prefers UAE processing; otherwise use the Claude API with zero retention, processed in the US or globally.
 16. **Beta scope.** With D7 (Mr. Agent sends itself) and D8 (autopilot), the full send path, the autopilot gate and the "let me confirm" protocol are all in the beta, so the beta moves to about weeks 16-20 (our guess). Still open: whether the WAHA fallback proof, self-hosted Langfuse (see Q14) and iPhone share-import move after beta. Moving them would save roughly 1-2 weeks. The soak test stays the launch gate either way.
 17. **Autopilot. DECIDED 2026-11-29 (D8):** both modes are offered, Approve mode and Autopilot, chosen by the agent per chat and as a default. Recommended defaults (R1): new agents start in Approve mode for two weeks, then switch chats to autopilot; Mr. Agent suggests switching where drafts are almost always sent unedited.
-18. **Autopilot in groups.** Recommended: **not at launch.** Groups stay in Approve mode (R5), because a group reply is seen by many people at once and group members never agreed to our product. Revisit after the beta, with data on how good group drafts are.
+18. **Autopilot in groups. DECIDED 2026-11-29 (D9): allowed from launch**, switched on per group, with the stricter group rules in 4.6 (replies only when addressed, quoted replies, group limits, disclosure on every reply, AI-to-AI loop guard, switch-off on complaints). The plan had recommended waiting until after the beta.
 
 **Things only a real phone can answer** (Stage 0): history depth with the "Desktop" identity; how the device shows in Linked devices; whether pairing by code works for the WhatsApp Business app (some accounts currently fail, 4.2); memory per session; how often sessions reconnect; how fast a reply on the phone reaches us; whether time-lock and capping ever appear at our volumes.
 
@@ -1074,7 +1082,7 @@ Grouped by area. Each line gives the limitation, how bad it is, and what we do a
 
 ## 18. Next steps
 
-1. **You:** decide the open questions in section 17, starting with Q12 (brokerage visibility), Q13 (stop rules) and Q18 (autopilot in groups).
+1. **You:** decide the open questions in section 17, starting with Q12 (brokerage visibility) and Q13 (stop rules).
 2. **You:** arrange 10-15 agent conversations (Stage 0 interviews). This is the most important step in the plan.
 3. **You:** get 3-5 spare, aged UAE numbers with phones (about one day).
 4. **You:** start Meta business verification (Meta Business Settings > Security Centre > Start verification). It runs in the background for later.
