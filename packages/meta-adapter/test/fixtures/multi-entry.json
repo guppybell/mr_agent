@@ -1,0 +1,83 @@
+{
+  "object": "whatsapp_business_account",
+  "entry": [
+    {
+      "id": "WABA1",
+      "changes": [
+        {
+          "field": "messages",
+          "value": {
+            "messaging_product": "whatsapp",
+            "metadata": {
+              "display_phone_number": "+971 50 000 0000",
+              "phone_number_id": "PNID1"
+            },
+            "contacts": [
+              {
+                "profile": {
+                  "name": "A"
+                },
+                "wa_id": "971501111111"
+              }
+            ],
+            "messages": [
+              {
+                "from": "971501111111",
+                "id": "wamid.M1",
+                "timestamp": "1764400800",
+                "type": "text",
+                "text": {
+                  "body": "one"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "field": "messages",
+          "value": {
+            "messaging_product": "whatsapp",
+            "metadata": {
+              "display_phone_number": "+971 50 000 0000",
+              "phone_number_id": "PNID1"
+            },
+            "statuses": [
+              {
+                "id": "wamid.OUT9",
+                "status": "delivered",
+                "timestamp": "1764400801",
+                "recipient_id": "971501111111"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "WABA2",
+      "changes": [
+        {
+          "field": "messages",
+          "value": {
+            "messaging_product": "whatsapp",
+            "metadata": {
+              "display_phone_number": "971509999999",
+              "phone_number_id": "PNID2"
+            },
+            "messages": [
+              {
+                "from": "971502222222",
+                "id": "wamid.M2",
+                "timestamp": "1764400802",
+                "type": "text",
+                "text": {
+                  "body": "two"
+                }
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

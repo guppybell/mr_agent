@@ -1,0 +1,91 @@
+{
+  "object": "whatsapp_business_account",
+  "entry": [
+    {
+      "id": "WABA1",
+      "changes": [
+        {
+          "field": "messages",
+          "value": {
+            "messaging_product": "whatsapp",
+            "metadata": {
+              "display_phone_number": "+971 50 000 0000",
+              "phone_number_id": "PNID1"
+            },
+            "statuses": [
+              {
+                "id": "wamid.OUT1",
+                "status": "sent",
+                "timestamp": "1764400300",
+                "recipient_id": "971501111111",
+                "recipient_user_id": "AE.BSUID111",
+                "pricing": {
+                  "billable": false,
+                  "pricing_model": "PMP",
+                  "type": "free_customer_service",
+                  "category": "service"
+                }
+              },
+              {
+                "id": "wamid.OUT1",
+                "status": "delivered",
+                "timestamp": "1764400301",
+                "recipient_id": "971501111111"
+              },
+              {
+                "id": "wamid.OUT1",
+                "status": "read",
+                "timestamp": "1764400302",
+                "recipient_id": "971501111111"
+              },
+              {
+                "id": "wamid.OUT2",
+                "status": "played",
+                "timestamp": "1764400303",
+                "recipient_id": "971501111111"
+              },
+              {
+                "id": "wamid.OUT3",
+                "status": "failed",
+                "timestamp": "1764400304",
+                "recipient_id": "971501111111",
+                "errors": [
+                  {
+                    "code": 131047,
+                    "title": "Re-engagement message",
+                    "message": "Re-engagement message",
+                    "error_data": {
+                      "details": "More than 24 hours have passed since the recipient last replied to the sender number."
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "wamid.OUT4",
+                "status": "failed",
+                "timestamp": "1764400305",
+                "recipient_id": "971501111111",
+                "errors": [
+                  {
+                    "code": 131026,
+                    "title": "Message undeliverable",
+                    "message": "Message undeliverable",
+                    "error_data": {
+                      "details": "x"
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "wamid.OUT5",
+                "status": "delivered",
+                "timestamp": "1764400306",
+                "recipient_user_id": "AE.BSUID222"
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

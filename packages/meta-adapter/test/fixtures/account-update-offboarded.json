@@ -1,0 +1,17 @@
+{
+  "object": "whatsapp_business_account",
+  "entry": [
+    {
+      "id": "WABA1",
+      "time": 1764400700,
+      "changes": [
+        {
+          "field": "account_update",
+          "value": {
+            "event": "ACCOUNT_OFFBOARDED"
+          }
+        }
+      ]
+    }
+  ]
+}
