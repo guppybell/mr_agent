@@ -1,0 +1,10 @@
+{
+  "name": "@mr-agent/core",
+  "private": true,
+  "type": "module",
+  "description": "Pure logic shared by Mr. Agent services: export parsing, disconnect rules, send guard, message normalising, group autopilot rules. No I/O.",
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc -p ."
+  }
+}
