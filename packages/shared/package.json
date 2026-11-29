@@ -1,0 +1,12 @@
+{
+  "name": "@mr-agent/shared",
+  "private": true,
+  "type": "module",
+  "description": "Contracts shared by every Mr. Agent service: engine seam, events, queues, brain and API shapes, config. Types and constants only.",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@mr-agent/core": "workspace:*"
+  }
+}

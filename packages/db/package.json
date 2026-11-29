@@ -3,5 +3,15 @@
   "private": true,
   "type": "module",
   "description": "Postgres migrations, tenant transactions (row-level security) and the message pipeline queries.",
-  "scripts": { "test": "vitest run", "typecheck": "tsc -p ." }
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc -p ."
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@mr-agent/core": "workspace:*",
+    "@mr-agent/shared": "workspace:*"
+  }
 }

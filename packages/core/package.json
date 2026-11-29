@@ -6,5 +6,8 @@
   "scripts": {
     "test": "vitest run",
     "typecheck": "tsc -p ."
+  },
+  "exports": {
+    ".": "./src/index.ts"
   }
 }

@@ -7,6 +7,16 @@ settings:
 importers:
 
   .:
+    dependencies:
+      '@mr-agent/core':
+        specifier: workspace:*
+        version: link:packages/core
+      '@mr-agent/db':
+        specifier: workspace:*
+        version: link:packages/db
+      '@mr-agent/shared':
+        specifier: workspace:*
+        version: link:packages/shared
     devDependencies:
       '@aws-sdk/client-s3':
         specifier: ^3.1176.0
@@ -62,6 +72,21 @@ importers:
         version: 7.0.2
 
   packages/core: {}
+
+  packages/db:
+    dependencies:
+      '@mr-agent/core':
+        specifier: workspace:*
+        version: link:../core
+      '@mr-agent/shared':
+        specifier: workspace:*
+        version: link:../shared
+
+  packages/shared:
+    dependencies:
+      '@mr-agent/core':
+        specifier: workspace:*
+        version: link:../core
 
 packages:
 

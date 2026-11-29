@@ -16,5 +16,10 @@
     "redis": "^6.4.0",
     "typescript": "^5.9.3",
     "vitest": "^3.2.7"
+  },
+  "dependencies": {
+    "@mr-agent/core": "workspace:*",
+    "@mr-agent/shared": "workspace:*",
+    "@mr-agent/db": "workspace:*"
   }
 }

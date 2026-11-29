@@ -1,30 +1,54 @@
 #!/usr/bin/env node
-// Runs one or more test files plus the type checks, from any copy of the repo.
-// Worker copies (git worktrees) have no node_modules, so this links the main checkout's
-// installed packages into the copy first. Override the source with MR_AGENT_DEPS.
+// Runs test files plus type checks, from any copy of the repo (main checkout, a session worktree,
+// or a Cline worker's private copy).
 //
-// Usage: node scripts/check.mjs packages/core/test/send-guard.test.ts [more test files]
-import { existsSync, symlinkSync } from 'node:fs';
+// Worker copies have no node_modules. This links them from a "deps root": MR_AGENT_ROOT, or the
+// main checkout by default. It links the root node_modules AND each workspace package's own
+// node_modules (pnpm keeps package dependencies there), but only where the copy has none.
+// A session working in its own worktree sets MR_AGENT_ROOT to that worktree (after `pnpm install`)
+// before running `cw`, so its workers see the dependencies that session added.
+//
+// Usage: node scripts/check.mjs [--tsc=apps/api,packages/db] <test files...>
+//   --tsc=  type-check these projects (each needs a tsconfig.json). Default: packages/core, packages/db,
+//           packages/shared (those that exist). Use --tsc= (empty) to skip type checks.
+import { existsSync, readdirSync, symlinkSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { resolve, dirname } from 'node:path';
+import { resolve, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const deps = process.env.MR_AGENT_DEPS || 'C:/Users/USER/Desktop/Mr Agent/node_modules';
-const local = resolve(root, 'node_modules');
+const depsRoot = resolve(process.env.MR_AGENT_ROOT || 'C:/Users/USER/Desktop/Mr Agent');
 
-if (!existsSync(resolve(local, 'vitest'))) {
-  if (existsSync(local)) {
-    console.error(`node_modules exists but has no vitest: ${local}`);
-    process.exit(2);
+function link(rel) {
+  const here = join(root, rel, 'node_modules');
+  const there = join(depsRoot, rel, 'node_modules');
+  if (existsSync(here) || !existsSync(there) || resolve(here) === resolve(there)) return;
+  symlinkSync(there, here, 'junction');
+}
+link('.');
+for (const group of ['apps', 'packages']) {
+  const dir = join(root, group);
+  if (!existsSync(dir)) continue;
+  for (const name of readdirSync(dir)) {
+    if (existsSync(join(dir, name, 'package.json'))) link(join(group, name));
   }
-  symlinkSync(deps, local, 'junction');
+}
+const nm = join(root, 'node_modules');
+if (!existsSync(join(nm, 'vitest'))) {
+  console.error(`no vitest in ${nm}; run pnpm install in ${depsRoot}`);
+  process.exit(2);
 }
 
-const run = (args) => spawnSync(process.execPath, args, { cwd: root, stdio: 'inherit' }).status ?? 1;
-const tests = process.argv.slice(2);
-let code = run([resolve(local, 'vitest/vitest.mjs'), 'run', ...tests]);
-for (const project of ['packages/core', 'packages/db', 'packages/shared'].filter(p => existsSync(resolve(root, p, 'tsconfig.json')))) {
-  if (code === 0) code = run([resolve(local, 'typescript/bin/tsc'), '-p', project]);
+const args = process.argv.slice(2);
+const tscArg = args.find(a => a.startsWith('--tsc='));
+const tests = args.filter(a => !a.startsWith('--tsc='));
+const projects = tscArg !== undefined
+  ? tscArg.slice(6).split(',').filter(Boolean)
+  : ['packages/core', 'packages/db', 'packages/shared'];
+
+const run = (a) => spawnSync(process.execPath, a, { cwd: root, stdio: 'inherit' }).status ?? 1;
+let code = tests.length ? run([join(nm, 'vitest/vitest.mjs'), 'run', ...tests]) : 0;
+for (const p of projects.filter(p => existsSync(join(root, p, 'tsconfig.json')))) {
+  if (code === 0) code = run([join(nm, 'typescript/bin/tsc'), '-p', p]);
 }
 process.exit(code);
