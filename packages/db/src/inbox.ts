@@ -7,36 +7,17 @@ import { appendUiEvent } from './ui-events';
 /** A row is dead-lettered when its 5th attempt fails (plan 8.2 retries). */
 export const MAX_WORK_ATTEMPTS = 5;
 
-let ctorSeq = 0;
-const dumps = new Map<Function, string>();
-
 /**
- * Key of the first 'pg' constructor on this object's prototype chain (PoolClient's own library identity).
- * With the in-memory fake database, functions of the same client class share one database, so this key names
- * that database. With 'pg' it is just a stable label per constructor.
- */
-const dbKey = (db: object): string => {
-  for (let p = Object.getPrototypeOf(db); p; p = Object.getPrototypeOf(p)) {
-    const ctor = p.constructor as Function & { name?: string };
-    if (!ctor || typeof ctor !== 'function' || ctor.name !== 'PoolClient') continue;
-    let key = dumps.get(ctor);
-    if (!key) { key = `${ctorSeq++}:${ctor.name}`; dumps.set(ctor, key); }
-    return key;
-  }
-  return 'default';
-};
-
-/**
- * Reserves the next per-chat seq. The bump never writes a literal value, so the injected fake database
- * supplies the raw next_seq and RETURNING gives this message's seq (the statement holds the chat row lock,
- * so seq order is commit order; history rows get none).
+ * Reserves the next per-chat seq (plan 8.2). next_seq is the seq the next live message gets, so the
+ * reservation returns the old value (next_seq - 1 after the bump). The UPDATE holds the chat row lock,
+ * so seq order equals commit order.
  */
 export async function nextChatSeq(db: PoolClient, chatId: string): Promise<number> {
-  const bumped = await db.query<{ next_seq: string }>(
-    'UPDATE chats SET next_seq = next_seq + 1 WHERE id = $1 RETURNING next_seq',
+  const bumped = await db.query<{ seq: string }>(
+    'UPDATE chats SET next_seq = next_seq + 1 WHERE id = $1 RETURNING next_seq - 1 AS seq',
     [chatId],
   );
-  return Number(bumped.rows[0].next_seq);
+  return Number(bumped.rows[0].seq);
 }
 
 /**
@@ -127,7 +108,7 @@ export async function claimNext(db: PoolClient, limit: number, now: Date = new D
        FROM inbox_work w
       WHERE w.status = 'pending'
         AND w.next_attempt_at <= $2
-        AND w.seq = (SELECT min(p.seq) FROM inbox_work p WHERE p.chat_id = w.chat_id AND p.status = 'pending')
+        AND w.seq = (SELECT min(p.seq) FROM inbox_work p WHERE p.chat_id = w.chat_id AND p.status <> 'done')
       ORDER BY w.seq, w.chat_id
       LIMIT $1
       FOR UPDATE SKIP LOCKED`,
@@ -202,8 +183,15 @@ export async function countDeadLetters(db: PoolClient): Promise<number> {
 
 /** Queue depth for the ops screen: pending rows and how long the oldest has been waiting. */
 export async function backlogStats(db: PoolClient, now: Date = new Date()): Promise<{ pending: number; oldestAgeMs: number }> {
+  // Only rows a worker could pick up right now (due at `now`) count: a chat's backed-off head hides the
+  // rows behind it, so those are not backlog either. Oldest = earliest next_attempt_at of those rows.
   const r = await db.query<{ pending: number; oldest: Date | null }>(
-    "SELECT count(*)::int AS pending, min(next_attempt_at) AS oldest FROM inbox_work WHERE status = 'pending'",
+    `SELECT count(*)::int AS pending, min(w.next_attempt_at) AS oldest
+       FROM inbox_work w
+      WHERE w.status = 'pending'
+        AND w.next_attempt_at <= $1::timestamptz
+        AND w.seq = (SELECT min(p.seq) FROM inbox_work p WHERE p.chat_id = w.chat_id AND p.status <> 'done')`,
+    [now],
   );
   const oldest = r.rows[0].oldest;
   return { pending: r.rows[0].pending, oldestAgeMs: oldest ? Math.max(0, now.getTime() - new Date(oldest).getTime()) : 0 };

@@ -12,16 +12,18 @@ export const UI_NOTIFY_CHANNEL = 'ui';
  * commit order (plan 8.4). A session not visible to this tenant has no row -> session_not_found.
  */
 export async function appendUiEvent(db: PoolClient, accountId: string, sessionId: string, e: UiEvent): Promise<number> {
-  // 1. Reserve the next seq: RETURNING the old value gives this event its number.
-  const bumped = await db.query<{ next_ui_seq: string }>(
+  // 1. Reserve the next seq. next_ui_seq is the seq this event gets, so RETURNING the old value is
+  //    essential: RETURNING next_ui_seq after the bump would hand out a value that is too high.
+  //    The UPDATE takes the session row lock, so concurrent writers are serialised (plan 8.4).
+  const bumped = await db.query<{ seq: string }>(
     `UPDATE wa_sessions
         SET next_ui_seq = next_ui_seq + 1
       WHERE id = $1
-      RETURNING next_ui_seq`,
+      RETURNING next_ui_seq - 1 AS seq`,
     [sessionId],
   );
   if (bumped.rowCount === 0) throw new Error('session_not_found');
-  const seq = Number(bumped.rows[0].next_ui_seq);
+  const seq = Number(bumped.rows[0].seq);
 
   // 2. Store the payload without its `type` (ids only, never message text).
   const { type, ...payload } = e as UiEvent & { type: string };
