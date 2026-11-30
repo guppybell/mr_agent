@@ -73,6 +73,8 @@ export class ConnectionPolicy {
   private code411Count = 0;
   private state: ConnectionPolicyReport['state'] = 'close';
   private needsRelink = false;
+  /** Set by a logged_out / banned verdict: no later close of the same socket may reopen it (4.11). */
+  private stopped = false;
   private restrictions: string[] = [];
   private reconnectCount = 0;
   private lastErrorCode: number | null = null;
@@ -132,6 +134,9 @@ export class ConnectionPolicy {
     this.lastErrorCode = code ?? null;
     if (code === 411) this.code411Count += 1;
 
+    // A 401/403 stop is final for this host: a second close (the socket's own 'close' after logout, or
+    // a supervisor stop) must never turn it back into a reconnect (4.11).
+    if (this.stopped) return this.lastAction ?? { kind: 'stop', reason: 'logged_out', detail: null };
     // Ask the database for the restart's new state before this close overwrites it (a crash may have
     // left a stale restriction state behind).
     const snap = await this.snapshot();
@@ -167,12 +172,14 @@ export class ConnectionPolicy {
         // Plan 4.11: stop, needs_relink, delete the keys, ask the agent to re-link. Never exit.
         await this.safeStop();
         this.needsRelink = true;
+        this.stopped = true;
         await this.saveSession({ state: 'needs_relink' });
         await this.wipeLogin();
         await this.ui({ type: 'alert', level: 'urgent', code: 'needs_relink', sessionId: this.o.sessionId });
         return this.lastAction;
       case 'banned':
         await this.safeStop();
+        this.stopped = true;
         // Write the state first: the alert UI event also writes the session row, and it must not land
         // between a partial 'restricted' write and this one.
         await this.saveSession({ state: 'restricted', restriction_state: 'restricted' });
