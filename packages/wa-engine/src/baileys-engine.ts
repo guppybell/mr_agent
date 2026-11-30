@@ -11,7 +11,7 @@ import type {
 import type { Boom } from '@hapi/boom';
 import { HttpsProxyAgent } from 'https-proxy-agent';
 import pino, { type Logger } from 'pino';
-import type { Agent } from 'node:http';
+import type { Agent } from 'node:https';
 import { normalizeMessage, type Restriction } from '@mr-agent/core';
 import type { ChannelAdapter, EngineEvent, GroupInfo, SendTextOptions } from '@mr-agent/shared';
 import type { PgAuthState } from './auth-store';
@@ -99,7 +99,8 @@ export class BaileysEngine implements ChannelAdapter {
     this.#o = o;
     this.#log = o.logger ?? pino({ level: 'silent' });
     if (o.proxyUrl) {
-      try { this.#agent = new HttpsProxyAgent(o.proxyUrl) as unknown as Agent; }
+      // Baileys types both settings as an https.Agent (Socket.d.ts); HttpsProxyAgent extends it.
+      try { this.#agent = new HttpsProxyAgent(o.proxyUrl) as Agent; }
       catch { throw new Error('proxy agent could not be built; refusing to connect directly'); }
     } else if (o.requireProxy) {
       throw new Error('session requires a proxy but none is configured; refusing to connect directly');
