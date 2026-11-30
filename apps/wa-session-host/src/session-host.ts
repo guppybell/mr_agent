@@ -1,4 +1,4 @@
-﻿// SessionHost: one ChannelAdapter wired to every session rule of plan 4 (section 4.3 session host).
+// SessionHost: one ChannelAdapter wired to every session rule of plan 4 (section 4.3 session host).
 //
 // - Lease first (4.3): nothing connects without the Redis lease, and a lost or failed renewal stops the
 //   adapter at once (the lease's onLost only calls stopSocket); nothing reconnects without the lease.
@@ -12,13 +12,15 @@
 // - The outbox is drained by Sender, only while the lease is held.
 // The session-scoped reads live in SessionQueries; this class only routes.
 // Clock, timers and sleeps are injectable. Ids only in logs; message text is never logged.
+import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { withTenant } from '@mr-agent/db';
-import type { Pool } from 'pg';
+import type { Pool, PoolClient } from 'pg';
 import type { NormalizedMessage } from '@mr-agent/core';
 import type { DataKeys } from '@mr-agent/wa-engine';
 import type { ChannelAdapter, EngineEvent } from '@mr-agent/shared';
 import { Inbound } from './inbound';
+import type { InboundEngine } from './inbound';
 import { ConnectionPolicy } from './connection-policy';
 import type { SessionSnapshot } from './connection-policy';
 import { Lease } from './lease';
@@ -79,6 +81,57 @@ export const SessionQueries = {
   },
 };
 
+/** The message gate used inside Inbound's engine wrapper: true = file it, false = hold it (4.5). */
+export interface PrivacyGate {
+  /** Reads privacy_done; a read that fails is a reply of false or a throw, never true. */
+  done(): Promise<boolean>;
+  /** Writes one message to quarantine, in its own tenant transaction. */
+  hold(m: NormalizedMessage): Promise<void>;
+}
+
+/** Gap between the retries of one quarantine write; the caller supplies [] in tests. */
+const HOLD_RETRY_DELAYS_MS = [100, 500, 2000];
+
+/**
+ * The engine Inbound subscribes to (plan 4.5). Inbound is the one subscriber of the engine, so the
+ * privacy gate has to live here: every event is passed through ONE promise chain, so arrival order is
+ * kept. A message is read against privacy_done first:
+ *   - true: handler(e) is called at once and NOT awaited inside the chain (the per-chat store queues it);
+ *   - anything else (false, or a read that failed): handler is never called and the message is held in
+ *     quarantine with bounded retries, then dropped with its wa id as the only log line.
+ * Every other event type (connection, history_progress, groups, ...) goes to handler unchanged; history
+ * messages are 'message' events with source 'history', so they take the same gate.
+ */
+export function gatedEngine(engine: InboundEngine, gate: PrivacyGate, retryDelaysMs: number[] = HOLD_RETRY_DELAYS_MS): InboundEngine {
+  return {
+    channel: engine.channel,
+    downloadMedia: raw => engine.downloadMedia(raw),
+    deleteForEveryone: (chatJid, waMessageId) => engine.deleteForEveryone(chatJid, waMessageId),
+    fetchGroups: () => engine.fetchGroups(),
+    on(handler: (e: EngineEvent) => void): () => void {
+      // One chain for every event: each waits for the previous one's answer, then the next starts.
+      let chain: Promise<void> = Promise.resolve();
+      return engine.on((e: EngineEvent) => {
+        chain = chain.then(async () => {
+          if (e.type !== 'message') { handler(e); return; }
+          const done = await gate.done().catch(() => false);
+          // Anything but an explicit true never reaches the inbox (fail closed).
+          if (done === true) { void handler(e); return; }
+          let last: unknown;
+          for (let i = 0; i <= retryDelaysMs.length; i++) {
+            if (i > 0) await delay(retryDelaysMs[i - 1]);
+            try { await gate.hold(e.message); return; } catch (err) { last = err; }
+          }
+          // Ids only: message text and phone numbers never reach a log line.
+          console.warn('session-host: quarantine write failed, message held nowhere', e.message.waId, last instanceof Error ? last.name : 'error');
+        }).catch(() => {});
+        // The chain is never rejected; a chain that fails anyway must not surface as an unhandled rejection.
+        void chain.catch(() => {});
+      });
+    },
+  };
+}
+
 export class SessionHost {
   readonly o: SessionHostOptions;
   readonly lease: Lease;
@@ -105,7 +158,20 @@ export class SessionHost {
     this.lease = this.#newLease();
     this.inbound = new Inbound({
       pool: o.pool, accountId: o.accountId, sessionId: o.sessionId, redis: o.redis, keys: o.keys,
-      pipeline: o.pipeline, engine: o.engine, sleep, cachePrefix: o.cachePrefix,
+      pipeline: o.pipeline, sleep, cachePrefix: o.cachePrefix,
+      // Inbound subscribes to the GATED engine: every message is read against privacy_done before the
+      // inbox sees it and is held in quarantine otherwise (4.5).
+      engine: gatedEngine({
+        channel: o.engine.channel,
+        on: h => o.engine.on(h),
+        downloadMedia: raw => o.engine.downloadMedia(raw),
+        deleteForEveryone: (chatJid, waMessageId) => o.engine.deleteForEveryone(chatJid, waMessageId),
+        fetchGroups: () => o.engine.fetchGroups(),
+      }, {
+        done: () => SessionQueries.privacyDone(o),
+        hold: m => tenant(db => this.quarantine.storeLive(db, { accountId: o.accountId, sessionId: o.sessionId }, [m]))
+          .then(() => undefined),
+      }, o.retryDelaysMs ?? HOLD_RETRY_DELAYS_MS),
       retryDelaysMs: o.retryDelaysMs,
       // Inbound owns the engine subscription for every event; messages it stores itself, the rest here.
       onEngineEvent: e => { void this.#onControl(e).catch(() => {}); },
@@ -132,8 +198,14 @@ export class SessionHost {
     });
   }
 
-  #tenant: <T>(fn: (db: import('pg').PoolClient) => Promise<T>) => Promise<T>;
+  #tenant: <T>(fn: (db: PoolClient) => Promise<T>) => Promise<T>;
   #sleepFn: (ms: number) => Promise<void>;
+
+  /** Holds one message in quarantine (its own tenant transaction). Shared by onMessage and the engine gate. */
+  #hold(m: NormalizedMessage): Promise<void> {
+    return this.#tenant(db => this.quarantine.storeLive(db, { accountId: this.o.accountId, sessionId: this.o.sessionId }, [m]))
+      .then(() => undefined);
+  }
 
   get state(): SessionState {
     return this.#state;
@@ -234,7 +306,8 @@ export class SessionHost {
 
   #newLease(): Lease {
     return new Lease({
-      redis: this.o.redis, sessionId: this.o.sessionId, owner: `host-${this.o.sessionId}`,
+      // Unique per instance: two overlapped hosts of one session must never read as one owner (4.3).
+      redis: this.o.redis, sessionId: this.o.sessionId, owner: `host-${this.o.sessionId}-${randomUUID()}`,
       // A lost lease stops the socket at once; the lease itself never connects or retries (4.3).
       onLost: () => {
         if (this.#state !== 'idle' && this.#state !== 'needs_relink') this.#state = 'lease_lost';
@@ -366,9 +439,10 @@ export class SessionHost {
   /** Live/history message entry for callers that feed the engine by hand: holds it when privacy is not done. */
   async onMessage(m: NormalizedMessage, source: 'live' | 'history'): Promise<'held' | 'inserted' | 'duplicate' | 'dropped_private' | 'error'> {
     if (this.#state !== 'running' || !this.lease.held) return 'error';
+    // The same rule as the engine gate: only an explicit true files the message; a failed read holds it.
     const done = await SessionQueries.privacyDone(this.o).catch(() => false);
-    if (!done) {
-      await this.#tenant(db => this.quarantine.storeLive(db, { accountId: this.o.accountId, sessionId: this.o.sessionId }, [m]));
+    if (done !== true) {
+      await this.#hold(m);
       return 'held';
     }
     const r = await this.inbound.handleMessage(m, { source });

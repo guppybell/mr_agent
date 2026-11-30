@@ -1,4 +1,4 @@
-﻿// Contract: apps/wa-session-host/test/session-host.test.ts. Plan 4.3, 4.6, 4.11, 4.12 with FakeEngine:
+// Contract: apps/wa-session-host/test/session-host.test.ts. Plan 4.3, 4.6, 4.11, 4.12 with FakeEngine:
 // nothing connects without the lease and a lost lease stops the socket; a restart loses nothing, repeats
 // nothing and keeps the order; a logout gives needs_relink without exiting the process; while
 // privacy_done is false history and live messages are held in quarantine only, and release files them;
@@ -46,10 +46,20 @@ const hosts: SessionHost[] = [];
 const waitFor = async (cond: () => Promise<boolean> | boolean, ms = 10_000): Promise<void> => {
   const end = Date.now() + ms;
   while (Date.now() < end) {
-    if (await cond()) return;
+    try { if (await cond()) return; } catch { /* a poll that throws is just not there yet */ }
     await new Promise(r => setTimeout(r, 20));
   }
   throw new Error('condition not reached');
+};
+
+/**
+ * The host's control events are handled asynchronously: `start()` resolves as soon as the engine is up,
+ * while its own 'connecting'/'open' events may still be in flight and leave the host 'busy'. Every test
+ * here waits for the settled state before calling tick() (a tick on a 'busy' host does nothing).
+ */
+const settled = async (h: SessionHost): Promise<void> => {
+  await waitFor(() => h.state !== 'busy', 3_000);
+  await waitFor(() => h.state === 'running', 3_000);
 };
 
 /** Seeds one account with one session; privacy_done and the state are the caller's choice. */
@@ -144,6 +154,7 @@ describe('session host: lease (4.3)', () => {
     expect(h2.state).toBe('running');
 
     // The lease is taken from us (or lost): one tick notices and closes the socket.
+    await settled(h2);
     await redis.del(`wa:lock:${A.sessionId}`);
     await h2.tick();
     await waitFor(() => e2.stopCount >= 1, 3_000);
@@ -209,21 +220,39 @@ describe('session host: quarantine (4.5)', () => {
     const h = make(A, e);
     const t = Math.floor(clockMs / 1000) - 300;
     expect(await h.start()).toBe(true);
-    // The host's message entry holds every message (history and live) while the picker is not finished.
-    expect(await h.onMessage(historyMessage('H-2', DM2, t + 1), 'history')).toBe('held');
-    expect(await h.onMessage(liveMessage('L-1', DM2, t + 2), 'live')).toBe('held');
-    expect(await h.onMessage(liveMessage('L-3', GROUP, t + 3), 'live')).toBe('held');
-    expect(await messageCount(A)).toBe(0);
-    const held = await tx(A, c => c.query<{ n: number }>('SELECT coalesce(sum(msg_count), 0)::int AS n FROM quarantine_batches WHERE session_id = $1', [A.sessionId]));
-    expect(held.rows[0].n).toBe(3);
+    // History and live messages reach the host ONLY as engine events; while the picker is not finished
+    // the gate holds every one of them and the inbox stays empty.
+    e.receive({ waId: 'H-2', chatJid: DM2, tsSec: t + 1 }, 'history');
+    e.receive({ waId: 'L-1', chatJid: DM2, tsSec: t + 2 });
+    e.receive({ waId: 'L-3', chatJid: GROUP, tsSec: t + 3 });
+    // One read at a time: a polling read must never overlap the release transaction (they would deadlock).
+    const heldCount = async (): Promise<number> => {
+      const r = await tx(A, c => c.query<{ n: number }>('SELECT coalesce(sum(msg_count), 0)::int AS n FROM quarantine_batches WHERE session_id = $1', [A.sessionId]));
+      return r.rows[0].n;
+    };
+    const stored = async (): Promise<string[]> => {
+      const r = await tx(A, c => c.query<{ wa_message_id: string }>('SELECT wa_message_id FROM messages WHERE session_id = $1 ORDER BY wa_message_id', [A.sessionId]));
+      return r.rows.map(x => x.wa_message_id);
+    };
+    await waitFor(async () => (await heldCount()) === 3);
+    expect(await stored()).toEqual([]);
     const picker = await tx(A, c => h.quarantine.list(<T>(fn: (x: PoolClient) => Promise<T>) => tx(A, fn), A));
     expect(picker.map(p => p.jid).sort()).toEqual([DM2, GROUP].sort());
 
-    const r = await h.releaseQuarantine([]);
+    // Release with DM2 private: only the group's message is filed, DM2's history is dropped.
+    const r = await h.releaseQuarantine([DM2]);
     expect(r.failed).toBe(0);
-    expect(await messageCount(A)).toBe(3);
-    // From now on live messages are filed normally.
-    expect(await h.onMessage(liveMessage('L-2', DM2, t + 3), 'live')).toBe('inserted');
+    await waitFor(async () => (await stored()).length === 1);
+    expect(await stored()).toEqual(['L-3']);
+
+    // From now on live messages are filed normally, and a private chat's message is still dropped.
+    e.receive({ waId: 'L-2', chatJid: GROUP, tsSec: t + 4 });
+    await waitFor(async () => (await stored()).length === 2);
+    expect(await stored()).toEqual(['L-2', 'L-3']);
+    e.receive({ waId: 'L-4', chatJid: DM2, tsSec: t + 5 });
+    await h.inbound.drainMessages();
+    await new Promise(r => setTimeout(r, 100));
+    expect(await stored()).toEqual(['L-2', 'L-3']);
     await h.stop();
   });
 });
@@ -236,6 +265,7 @@ describe('session host: groups (4.6)', () => {
     e.groups = [group(GROUP, 'Listing group')];
     const h = make(A, e);
     expect(await h.start()).toBe(true);
+    await settled(h);
     e.emit({ type: 'history_progress', percent: 100, done: true });
     await waitFor(async () => e.fetchGroupsCalls === 1);
     await waitFor(async () => (await tx(A, c => c.query('SELECT 1 FROM groups WHERE session_id = $1', [A.sessionId]))).rowCount === 1);
@@ -257,6 +287,7 @@ describe('session host: daily recycle (4.3)', () => {
     const e = engine();
     const h = make(A, e);
     expect(await h.start()).toBe(true);
+    await settled(h);
     // The recycle lands in the 02:00-05:00 Dubai window, more than an hour after now.
     const at = h.nextRecycleAt!;
     const dubai = new Date(at + 4 * 3600_000);
