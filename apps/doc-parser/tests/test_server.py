@@ -26,6 +26,11 @@ for p in (APP, HERE):
     if p not in sys.path:
         sys.path.insert(0, p)
 
+# The fake engine is opt-in (DOC_PARSER_ALLOW_FAKE=1); these tests exist to exercise it.
+# Set before main() is called in any test, and restored in tearDownModule.
+_SAVED_ALLOW_FAKE = os.environ.get("DOC_PARSER_ALLOW_FAKE")
+os.environ["DOC_PARSER_ALLOW_FAKE"] = "1"
+
 import server  # noqa: E402
 from docling_engine import EngineError, EngineUnavailable, ParsedDoc  # noqa: E402
 from make_pdf import make_pdf  # noqa: E402
@@ -44,7 +49,7 @@ HTML = b"<html><body><h1>Price list</h1><table><tr><td>1BR</td></tr></table></bo
 DOCX = b"PK\x03\x04" + b"\x00" * 60
 
 
-def start(engine, max_bytes=None, timeout=None) -> tuple[server.ThreadingHTTPServer, int]:
+def start(engine, max_bytes=None, timeout=None, max_concurrent=None) -> tuple[server.ThreadingHTTPServer, int]:
     """Start a server on a free port in a background thread; returns (httpd, port)."""
     port = server.free_port()
     kw = {}
@@ -52,6 +57,8 @@ def start(engine, max_bytes=None, timeout=None) -> tuple[server.ThreadingHTTPSer
         kw["max_bytes"] = max_bytes
     if timeout is not None:
         kw["timeout"] = timeout
+    if max_concurrent is not None:
+        kw["max_concurrent"] = max_concurrent
     httpd = server.make_server(engine, TOKEN, port=port, **kw)
     started.append(httpd)  # stopped in tearDownModule even if a test forgets its own cleanup
     threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
@@ -87,6 +94,10 @@ def tearDownModule() -> None:
             pass
         httpd.server_close()
     started.clear()
+    if _SAVED_ALLOW_FAKE is None:
+        os.environ.pop("DOC_PARSER_ALLOW_FAKE", None)
+    else:
+        os.environ["DOC_PARSER_ALLOW_FAKE"] = _SAVED_ALLOW_FAKE
 
 
 def request(port: int, method: str, path: str, body: bytes | None = None,
@@ -346,24 +357,33 @@ class ParseTests(unittest.TestCase):
         self.assertNotIn("secret-body-marker", text)
 
     def test_concurrent_requests(self):
-        results = []
+        # Raise the cap for this one test: the default of 2 would answer 503 to the rest.
+        engine = server.FakeEngine()
+        httpd, port = start(engine, max_concurrent=8)
+        try:
+            results = []
 
-        def one(i: int):
-            results.append(parse(self.port, make_pdf(), "doc%d.pdf" % i)[0])
+            def one(i: int):
+                results.append(parse(port, make_pdf(), "doc%d.pdf" % i)[0])
 
-        threads = [threading.Thread(target=one, args=(i,)) for i in range(6)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
+            threads = [threading.Thread(target=one, args=(i,)) for i in range(6)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
         self.assertEqual(results, [200] * 6)
-        self.assertEqual(self.engine.calls, 6)
+        self.assertEqual(engine.calls, 6)
 
 
 class ConfigTests(unittest.TestCase):
     def test_defaults(self):
         self.assertEqual(server.DEFAULT_PORT, 4500)
         self.assertEqual(server.DEFAULT_HOST, "127.0.0.1")
+        self.assertEqual(server.DEFAULT_READ_TIMEOUT, 30.0)
+        self.assertEqual(server.DEFAULT_MAX_CONCURRENT, 2)
 
     def test_detect_suffix_units(self):
         self.assertEqual(server.detect_suffix(b"%PDF-1.7 x", "a.bin"), ".pdf")
@@ -415,9 +435,92 @@ class BuildEngineTests(unittest.TestCase):
             eng.parse("x.pdf", ".pdf")
 
     def test_fake_choice(self):
-        with redirect_stderr(io.StringIO()):
-            eng = server.build_engine("fake")
+        saved = os.environ.get("DOC_PARSER_ALLOW_FAKE")
+        os.environ["DOC_PARSER_ALLOW_FAKE"] = "1"
+        try:
+            with redirect_stderr(io.StringIO()):
+                eng = server.build_engine("fake")
+        finally:
+            if saved is None:
+                os.environ.pop("DOC_PARSER_ALLOW_FAKE", None)
+            else:
+                os.environ["DOC_PARSER_ALLOW_FAKE"] = saved
         self.assertEqual(eng.name, "fake")
+
+    def test_fake_needs_explicit_opt_in(self):
+        # DOC_PARSER_ENGINE=fake with NODE_ENV unset must NOT silently serve fake parses.
+        saved = {k: os.environ.get(k) for k in ("DOC_PARSER_ALLOW_FAKE", "NODE_ENV",
+                                                "DOC_PARSER_ENGINE")}
+        os.environ.pop("DOC_PARSER_ALLOW_FAKE", None)
+        os.environ.pop("NODE_ENV", None)
+        os.environ["DOC_PARSER_ENGINE"] = "fake"
+        try:
+            with redirect_stderr(io.StringIO()):
+                eng = server.build_engine()
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        self.assertEqual(eng.name, "unavailable")
+
+    def test_fake_flag_needs_opt_in(self):
+        saved = os.environ.pop("DOC_PARSER_ALLOW_FAKE", None)
+        token = os.environ.get("INTERNAL_TOKEN")
+        os.environ["INTERNAL_TOKEN"] = TOKEN
+        try:
+            with redirect_stderr(io.StringIO()):
+                rc = server.main(["--fake"])
+        finally:
+            if saved is not None:
+                os.environ["DOC_PARSER_ALLOW_FAKE"] = saved
+            if token is None:
+                os.environ.pop("INTERNAL_TOKEN", None)
+            else:
+                os.environ["INTERNAL_TOKEN"] = token
+        self.assertEqual(rc, 2)
+
+
+class BusyTests(unittest.TestCase):
+    """MAX_CONCURRENT parses at a time; the slot is held while the engine thread runs."""
+
+    def setUp(self):
+        self.engine = server.FakeEngine()
+        self.httpd, self.port = start(self.engine, max_concurrent=1)
+
+    def tearDown(self):
+        self.engine.delay = 0.0
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+    def test_busy_503_when_full(self):
+        self.engine.delay = 0.6
+        first = []
+        t = threading.Thread(target=lambda: first.append(parse(self.port, make_pdf())))
+        t.start()
+        time.sleep(0.2)
+        status, body = parse(self.port, make_pdf())
+        t.join()
+        self.assertEqual(status, 503)
+        self.assertEqual(body, {"error": "busy"})
+        self.assertEqual(first[0][0], 200)
+
+    def test_slot_released_after_504(self):
+        self.engine.delay = 1.0
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.httpd, self.port = start(self.engine, timeout=0.2, max_concurrent=1)
+        status, _ = parse(self.port, make_pdf())
+        self.assertEqual(status, 504)
+        # The abandoned engine thread still holds the only slot until it really finishes.
+        status, body = parse(self.port, make_pdf())
+        self.assertEqual(status, 503)
+        self.assertEqual(body, {"error": "busy"})
+        time.sleep(1.2)  # past the engine's sleep: the thread ended and released its slot
+        self.engine.delay = 0.0
+        status, _ = parse(self.port, make_pdf())
+        self.assertEqual(status, 200)
 
 
 @unittest.skipUnless(DOCLING_PRESENT, "docling is not installed")

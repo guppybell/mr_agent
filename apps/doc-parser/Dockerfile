@@ -1,5 +1,6 @@
 # apps/doc-parser: Docling behind a small internal HTTP API (docs/BUILD-PLAN.md section 9).
-# Docling pulls native/ML wheels, so the image is Debian slim + Python 3.11 (the plan's floor).
+# Docling pulls native/ML wheels, so the image is Debian slim + Python 3.11 (the plan's floor and
+# what apps/doc-parser/README.md documents; keep the two in step if either moves).
 # No credentials are baked in: INTERNAL_TOKEN is passed at run time and the service refuses to
 # start without it. Nothing is written to disk except a per-request temp dir that is deleted.
 FROM python:3.11-slim
