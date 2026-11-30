@@ -1,7 +1,7 @@
 'use client';
 // Small React hooks shared by every screen.
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { useRouter } from 'next/navigation';
+import { usePathname, useRouter } from 'next/navigation';
 import type { UiEvent, UiEventEnvelope } from '@mr-agent/shared';
 import { getApi, getLive } from './client';
 
@@ -25,15 +25,20 @@ export function useLiveEvents(fn: (e: UiEvent, env: UiEventEnvelope) => void, en
   }, [enabled]);
 }
 
-/** Whether the live connection is up (for a plain "live" / "offline" text marker). */
+/**
+ * Whether the live connection is up (for a plain "live" / "offline" text marker).
+ * Re-runs on every pathname change so it also starts the live connection after a sign-in that
+ * happens on /sign-in and then navigates away (the hook's host component stays mounted).
+ */
 export function useLiveStatus(): boolean {
+  const pathname = usePathname() ?? '';
   const [up, setUp] = useState(false);
   useEffect(() => {
-    if (!getApi().isSignedIn()) return;
+    if (!getApi().isSignedIn()) { setUp(false); return; }
     const live = getLive();
     setUp(live.connected());
     return live.onStatus(setUp);
-  }, []);
+  }, [pathname]);
   return up;
 }
 
