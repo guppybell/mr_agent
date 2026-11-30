@@ -8,3 +8,4 @@ export * from './vault';
 export * from './style';
 export * from './raw-store';
 export * from './pipeline';
+export * from './style-source';
