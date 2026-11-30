@@ -14,7 +14,7 @@ export const ENV = {
   APP_DATABASE_URL: 'app_user, everything else (RLS applies)',
   DIRECT_DATABASE_URL: 'unpooled app_user connection for LISTEN',
   REDIS_URL: 'redis://localhost:6379',
-  S3_ENDPOINT: 'http://localhost:8333 locally',
+  S3_ENDPOINT: 'http://localhost:9000 locally',
   S3_ACCESS_KEY: '', S3_SECRET_KEY: '',
   KMS_MODE: "'local' (dev master key from LOCAL_MASTER_KEY) or 'aws'",
   LOCAL_MASTER_KEY: '32-byte hex, dev only',

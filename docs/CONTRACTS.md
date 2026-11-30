@@ -54,7 +54,7 @@ Plan stage 7 (native Expo app) is not started: decision D3 keeps screens minimal
   - S6 (600s): `cloud_numbers`, `cloud_webhook_events`, `channel_switches`.
   - S7 (700s): `soak_runs`, `alerts`.
 - Tests: `packages/db/test/helpers.ts` gives `createTestDb()` (fresh migrated database, `app` pool as app_user) and `seedAccount()`. Every DB test file must also pass the existing `rls.test.ts` ("every public table has forced RLS").
-- Local services: `docker compose up -d` (Postgres 55432, Redis 6379, S3 8333). Shared by all sessions; tests use random throwaway databases, so they never collide.
+- Local services: `docker compose up -d` (Postgres 55432, Redis 6379, S3 9000). Shared by all sessions; tests use random throwaway databases, so they never collide.
 
 ## 5. How to build and test
 
