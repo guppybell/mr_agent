@@ -200,16 +200,16 @@ function ChatScreen({ id }: { id: string }) {
   /** Draft ids the agent has acted on: once acted on, a stale copy from the cache is not "pending". */
   const actedDrafts = useRef(new Set<string>());
   /**
-   * The refresh count when an action started, per draft. A list read that started before the action
-   * is from before it, so its copy of the draft is not trusted; the later refresh carries the verdict.
+   * When each action was taken. A live event or a list read that arrives after it is newer than the
+   * action, so it carries the truth (e.g. a cancelled message puts its draft back to pending); only
+   * copies older than the action (the optimistic hide, the cache) are kept out.
    */
-  const fetchSeq = useRef(0);
   const actedAt = useRef(new Map<string, number>());
 
   /** Records that the agent acted on a draft now (called before the action starts). */
   const markActed = (draft: DraftView): void => {
     actedDrafts.current.add(draft.id);
-    actedAt.current.set(draft.id, fetchSeq.current + 1);
+    actedAt.current.set(draft.id, Date.now());
   };
 
   useEffect(() => {
@@ -218,6 +218,14 @@ function ChatScreen({ id }: { id: string }) {
   }, []);
 
   const say = (n: string | null): void => { setNotice(n); };
+
+  /** A newer update (live event, or a list read that started after the action) lifts the optimistic hide. */
+  const unact = useCallback((draftId: string, newerThan: number): void => {
+    const at = actedAt.current.get(draftId);
+    if (at === undefined || newerThan < at) return;
+    actedDrafts.current.delete(draftId);
+    actedAt.current.delete(draftId);
+  }, []);
 
   /** The chat summary from the chat list (there is no single-chat GET in ROUTES). */
   const loadChat = useCallback(async (): Promise<ChatSummary | null> => {
@@ -255,10 +263,12 @@ function ChatScreen({ id }: { id: string }) {
    * action, so its copy of the draft is not trusted; the refresh after the action carries the verdict.
    */
   const loadDrafts = useCallback(async (): Promise<void> => {
-    const seq = fetchSeq.current;
+    const startedAt = Date.now();
     const list = await getApi().drafts(id);
     if (!alive.current) return;
-    const fresh = list.filter(d => (actedAt.current.get(d.id) ?? 0) <= seq);
+    // A read that started before the latest action on a draft is older than that action, so its copy
+    // of the draft is not trusted; the refresh after the action carries the verdict.
+    const fresh = list.filter(d => (actedAt.current.get(d.id) ?? 0) <= startedAt);
     setDrafts(fresh);
     setKnownDrafts(prev => mergeDrafts(prev, fresh));
     writeArray(draftsKey(id), fresh);
@@ -266,7 +276,6 @@ function ChatScreen({ id }: { id: string }) {
 
   /** Fetches the chat summary, the newest page and the drafts. Returns the first failure, if any. */
   const refresh = useCallback(async (): Promise<unknown> => {
-    fetchSeq.current += 1;
     const results = await Promise.allSettled([loadChat(), loadNewest(), loadDrafts()]);
     if (!alive.current) return null;
     const chatResult = results[0];
@@ -306,6 +315,11 @@ function ChatScreen({ id }: { id: string }) {
   const onEvent = useCallback((e: UiEvent) => {
     const chatId = 'chatId' in e && typeof e.chatId === 'string' ? e.chatId : null;
     if (chatId !== null && chatId !== id) return;
+    // An event about this chat is newer than any action before it: a draft it names may be pending
+    // again (a cancelled queued message puts its draft back), so the optimistic hide is lifted.
+    const now = Date.now();
+    if (e.type === 'draft.ready') unact(e.draftId, now);
+    else if (e.type === 'chat.updated') for (const d of actedDrafts.current) unact(d, now);
     if (e.type === 'message.queued') {
       setSendAt(prev => ({ ...prev, [e.messageId]: e.sendAt }));
       return;
@@ -317,7 +331,7 @@ function ChatScreen({ id }: { id: string }) {
       return;
     }
     void refresh();
-  }, [id, refresh]);
+  }, [id, refresh, unact]);
   useLiveEvents(onEvent, signedIn);
 
   const loadOlder = async (): Promise<void> => {
@@ -382,6 +396,9 @@ function ChatScreen({ id }: { id: string }) {
       }
       setOffline(false);
       say(null);
+      // The refresh below is newer than the action; it shows the draft's real verdict (a cancel may
+      // have put it back to pending, so nothing stays hidden forever either).
+      unact(draft.id, Date.now());
       await refresh();
     }).finally(() => setBusy(false));
   };
@@ -398,6 +415,7 @@ function ChatScreen({ id }: { id: string }) {
       }
       setOffline(false);
       say(null);
+      unact(draft.id, Date.now());
       await refresh();
     }).finally(() => setBusy(false));
   };

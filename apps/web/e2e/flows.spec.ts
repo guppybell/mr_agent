@@ -102,8 +102,8 @@ test.describe('connect and privacy picker', () => {
     await page.getByRole('button', { name: 'Save these choices' }).click();
     await expect(page.getByRole('status')).toContainText('Saved.');
 
-    // Back on Connect the picker can be reopened.
-    await page.getByRole('button', { name: 'Close the privacy picker' }).click();
+    // Saving closes the picker (Connect shows the same "Saved." line and offers the reopen button).
+    await expect(page.getByRole('button', { name: 'Close the privacy picker' })).toHaveCount(0);
     await expect(page.getByRole('button', { name: 'Reopen privacy picker' })).toBeVisible();
   });
 
@@ -254,7 +254,7 @@ test.describe('reply mode switch', () => {
 test.describe('autopilot activity', () => {
   test('deletes an autopilot message for everyone', async ({ page }) => {
     await signIn(page);
-    await page.getByRole('link', { name: 'Autopilot' }).click();
+    await page.getByRole('link', { name: 'Autopilot', exact: true }).click();
     await expect(page.getByRole('heading', { level: 1, name: 'Autopilot activity' })).toBeVisible();
 
     // The newest sent row is Sara's (12 minutes ago); Priya's held question is older.
@@ -285,8 +285,10 @@ test.describe('kill switch', () => {
     await card.getByRole('radio', { name: /^View only/ }).check();
     await expect(card).toContainText('Kill switch for your WhatsApp session: view_only');
 
-    // Turning it back off is the one change that asks first.
-    await card.getByRole('radio', { name: /^Off/ }).check();
+    // Turning it back off is the one change that asks first. It is not checked yet, so a click works.
+    const off = card.getByRole('radio', { name: /^Off/ });
+    await expect(off).not.toBeChecked();
+    await off.click();
     const confirm = page.getByRole('group', { name: 'Confirm turning the kill switch off' });
     await expect(confirm).toBeVisible();
     await confirm.getByRole('button', { name: 'Yes, turn the kill switch off' }).click();
