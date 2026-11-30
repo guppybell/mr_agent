@@ -581,3 +581,125 @@ describe('end-to-end zip import', () => {
     expect(msg.rows.some((m) => (m.text ?? '').includes('[PHONE_1]'))).toBe(true);
   });
 });
+
+describe('privacy: skipped rows and exports metadata', () => {
+  // System and deleted lines carry phone numbers and emails too; they are stored for the report,
+  // so they must be masked exactly like message text.
+  const LINES = [
+    '05/03/2024, 14:07 - +971 50 123 4567 added you',
+    '05/03/2024, 14:08 - Ahmed Khan: Hello, is the Marina apartment still available?',
+    '05/03/2024, 14:09 - Sara (Agent): You deleted this message',
+    '05/03/2024, 14:10 - Messages to this chat and calls are now secured. Contact ahmed.khan@example.com or +971 50 987 6543',
+  ];
+
+  const RAW = ['971 50 123 4567', '971501234567', '971 50 987 6543', '971509876543', 'ahmed.khan@example.com'];
+
+  it('masks system and deleted lines in every export_rows column', async () => {
+    const r = await createExport(deps(), {
+      accountId: A.accountId, sessionId: A.sessionId,
+      fileName: 'WhatsApp Chat with +971 50 123 4567.txt', bytes: strToU8(uniq(LINES)),
+    });
+    const chat = await seedChat({
+      accountId: A.accountId, sessionId: A.sessionId, jid: '971501234578@s.whatsapp.net', title: 'Ahmed Khan', messages: [],
+    });
+    const st = await stageExport(deps(), {
+      accountId: A.accountId, exportId: r.exportId, chatId: chat, meName: 'Ahmed Khan',
+    });
+    expect(st.skipped).toBe(3);
+    expect(st.gap).toBe(1);
+
+    const rows = await withTenant(db.app, A.accountId, (c) =>
+      c.query<Record<string, unknown>>(
+        'SELECT * FROM export_rows WHERE export_id = $1 ORDER BY idx', [r.exportId]));
+    expect(rows.rows).toHaveLength(4);
+    const dump = rows.rows.map((x) => JSON.stringify(x)).join('\n');
+    for (const raw of RAW) expect(dump).not.toContain(raw);
+    expect(dump).toContain('[PHONE_1]');
+    expect(dump).toContain('[PHONE_2]');
+    expect(dump).toContain('[EMAIL_1]');
+
+    // Only the id/account/export/chat columns may hold digits; every text column is masked.
+    const texts = await withTenant(db.app, A.accountId, (c) =>
+      c.query<{ kind: string; text_masked: string; sender_name: string | null; attachment: string | null }>(
+        'SELECT kind, text_masked, sender_name, attachment FROM export_rows WHERE export_id = $1 ORDER BY idx',
+        [r.exportId]));
+    expect(texts.rows[0].kind).toBe('system');
+    expect(texts.rows[0].text_masked).toBe('[PHONE_1] added you');
+    expect(texts.rows[0].sender_name).toBeNull();
+    expect(texts.rows[2].kind).toBe('deleted');
+    expect(texts.rows[3].text_masked).toContain('Contact [EMAIL_1] or [PHONE_2]');
+  });
+
+  it('keeps exports.report, me_name, file_name and error free of raw phone numbers and emails', async () => {
+    const r = await createExport(deps(), {
+      accountId: A.accountId, sessionId: A.sessionId,
+      fileName: 'WhatsApp Chat with +971 50 123 4567 (ahmed.khan@example.com).txt', bytes: strToU8(uniq(LINES)),
+    });
+    await analyzeExport(deps(), { accountId: A.accountId, exportId: r.exportId, agentNames: ['Ahmed Khan'] });
+    const chat = await seedChat({
+      accountId: A.accountId, sessionId: A.sessionId, jid: '971501234579@s.whatsapp.net',
+      title: 'Ahmed Khan +971 50 987 6543', messages: [],
+    });
+    await stageExport(deps(), {
+      accountId: A.accountId, exportId: r.exportId, chatId: chat, meName: 'Ahmed Khan',
+    });
+
+    const exp = await withTenant(db.app, A.accountId, (c) =>
+      c.query<{ file_name: string; me_name: string | null; report: unknown; error: string | null }>(
+        'SELECT file_name, me_name, report, error FROM exports WHERE id = $1', [r.exportId]));
+    expect(exp.rows[0].file_name).toContain('[PHONE_1]');
+    expect(exp.rows[0].file_name).toContain('[EMAIL_1]');
+    expect(exp.rows[0].me_name).toBe('Ahmed Khan');
+    const dump = JSON.stringify(exp.rows[0]);
+    for (const raw of RAW) expect(dump).not.toContain(raw);
+  });
+
+  it('masks a phone-number meName before it is stored, even when the agent confirms it as given', async () => {
+    // System-only transcript so the sender list stays empty and any meName is accepted.
+    const only = [
+      '05/03/2024, 14:07 - +971 50 987 6543 added you',
+      '05/03/2024, 14:08 - Messages and calls are end-to-end encrypted.',
+    ].join('\n');
+    const r = await createExport(deps(), {
+      accountId: A.accountId, sessionId: A.sessionId, fileName: 'WhatsApp Chat with Ahmed Khan.txt', bytes: strToU8(uniq([only])),
+    });
+    const chat = await seedChat({
+      accountId: A.accountId, sessionId: A.sessionId, jid: '971501234580@s.whatsapp.net',
+      title: 'Ahmed Khan +971 50 987 6543', messages: [],
+    });
+    await stageExport(deps(), {
+      accountId: A.accountId, exportId: r.exportId, chatId: chat, meName: '+971 50 987 6543',
+    });
+    const exp = await withTenant(db.app, A.accountId, (c) =>
+      c.query<{ me_name: string | null }>('SELECT me_name FROM exports WHERE id = $1', [r.exportId]));
+    expect(exp.rows[0].me_name).toBe('[PHONE_1]');
+    const rows = await withTenant(db.app, A.accountId, (c) =>
+      c.query<Record<string, unknown>>('SELECT * FROM export_rows WHERE export_id = $1 ORDER BY idx', [r.exportId]));
+    expect(rows.rows[0].text_masked).toBe('[PHONE_1] added you');
+    const dump = JSON.stringify(rows.rows);
+    for (const raw of RAW) expect(dump).not.toContain(raw);
+  });
+
+  it('masks a parse error so it cannot carry a raw phone number or email', async () => {
+    const bad = [
+      '05/03/2024, 14:07 - Messages and calls are end-to-end encrypted.',
+      'not a valid line from +971 50 987 6543 or ahmed.khan@example.com',
+    ].join('\n');
+    const r = await createExport(deps(), {
+      accountId: A.accountId, sessionId: A.sessionId, fileName: 'WhatsApp Chat with Ahmed Khan.txt', bytes: strToU8(bad),
+    });
+    // Whatever the parser does with the line (accept or fail), an error must never leak it raw.
+    try {
+      const rep = await analyzeExport(deps(), { accountId: A.accountId, exportId: r.exportId, agentNames: [] });
+      const stored = await withTenant(db.app, A.accountId, (c) =>
+        c.query<{ report: unknown; error: string | null }>('SELECT report, error FROM exports WHERE id = $1', [r.exportId]));
+      const dump = `${JSON.stringify(rep)}${JSON.stringify(stored.rows[0])}`;
+      expect(dump).not.toContain('971 50 987 6543');
+      expect(dump).not.toContain('ahmed.khan@example.com');
+    } catch (err) {
+      const msg = (err as Error).message;
+      expect(msg).not.toContain('971 50 987 6543');
+      expect(msg).not.toContain('ahmed.khan@example.com');
+    }
+  });
+});
