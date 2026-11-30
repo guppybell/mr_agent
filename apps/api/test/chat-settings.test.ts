@@ -119,6 +119,29 @@ describe('PATCH /v1/chats/:id', () => {
     expect(await outboxStatus(t, agent)).toBe('pending');
   });
 
+  it('privacy private without replyMode stores approve and keeps the response in sync', async () => {
+    const c = await dm(t);
+    expect((await patch(`/v1/chats/${c}`, { replyMode: 'autopilot' })).statusCode).toBe(200);
+    expect((await chatRow(t, c)).reply_mode).toBe('autopilot');
+    const r = await patch(`/v1/chats/${c}`, { privacy: 'private' });
+    expect(r.statusCode, JSON.stringify(r.json())).toBe(200);
+    expect(r.json()).toMatchObject({ privacy: 'private', replyMode: 'approve' });
+    expect((await chatRow(t, c)).reply_mode).toBe('approve');
+  });
+
+  it('privacy ai_off stores approve and cancels pending autopilot sends only', async () => {
+    const c = await dm(t);
+    expect((await patch(`/v1/chats/${c}`, { replyMode: 'autopilot' })).statusCode).toBe(200);
+    const auto = await queued(t, c, 'autopilot', `off-a-${c}`);
+    const agent = await queued(t, c, 'agent', `off-g-${c}`);
+    const r = await patch(`/v1/chats/${c}`, { privacy: 'ai_off' });
+    expect(r.statusCode, JSON.stringify(r.json())).toBe(200);
+    expect(r.json()).toMatchObject({ privacy: 'ai_off', replyMode: 'approve', cancelledSends: 1 });
+    expect(await chatRow(t, c)).toMatchObject({ privacy: 'ai_off', reply_mode: 'approve' });
+    expect(await outboxStatus(t, auto)).toBe('cancelled');
+    expect(await outboxStatus(t, agent)).toBe('pending');
+  });
+
   it('a group of unknown size needs largeGroupConfirmed for autopilot', async () => {
     const g = await chat(t, '120363000000000001@g.us');
     let r = await patch(`/v1/chats/${g}`, { replyMode: 'autopilot' });

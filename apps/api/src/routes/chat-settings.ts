@@ -118,18 +118,31 @@ export function chatSettingsRoutes(deps: ApiDeps) {
           throw new HttpError(422, 'autopilot_not_allowed', 'autopilot_not_allowed');
         }
 
-        // Switching to approve: the autopilot's queued answers are taken back; the agent's own sends stay.
-        if (body.replyMode === 'approve' && chat.reply_mode === 'autopilot') cancelled += await cancelAutopilot(db, id);
+        // Rule (plan 4.13, 8.2): whenever the resulting privacy is private or ai_off, the stored reply mode
+        // must be approve. Cancel the autopilot's queued answers; the agent's own sends stay pending.
+        const restricted = privacy === 'ai_off' || privacy === 'private';
+        if (body.privacy !== undefined && restricted && (body.replyMode !== undefined || chat.reply_mode !== 'approve')) {
+          if (replyMode === 'autopilot') replyMode = 'approve';
+        }
+        let replyModeChanged = body.replyMode !== undefined && body.replyMode !== chat.reply_mode;
+        if (restricted && replyMode !== chat.reply_mode) replyModeChanged = true;
+
+        // Switching to approve (or being forced to it): the autopilot's queued answers are taken back; the
+        // agent's own sends stay pending.
+        if (replyModeChanged && chat.reply_mode === 'autopilot' && replyMode === 'approve') {
+          cancelled += await cancelAutopilot(db, id);
+        }
 
         // Private (plan 8.2 step 1): cancel anything still queued for the chat, then wipe every message we
-        // stored for it. Private chats keep the approve mode.
+        // stored for it.
         if (body.privacy === 'private' && chat.privacy !== 'private') {
           cancelled += (await cancelPendingForChat(db, id, 'agent')).length;
           deleted = (await db.query('DELETE FROM messages WHERE chat_id = $1', [id])).rowCount ?? 0;
-          if (replyMode === 'autopilot') replyMode = 'approve';
         }
 
-        if (body.replyMode !== undefined) await db.query('UPDATE chats SET reply_mode = $2 WHERE id = $1', [id, replyMode]);
+        // Write reply_mode whenever it actually changes (explicit request or forced by the privacy rule) so
+        // the response always matches what is stored.
+        if (replyMode !== chat.reply_mode) await db.query('UPDATE chats SET reply_mode = $2 WHERE id = $1', [id, replyMode]);
         if (body.privacy !== undefined) await db.query('UPDATE chats SET privacy = $2 WHERE id = $1', [id, body.privacy]);
         if (body.watched !== undefined) await db.query('UPDATE chats SET watched = $2 WHERE id = $1', [id, body.watched]);
 
