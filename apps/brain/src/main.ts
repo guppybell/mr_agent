@@ -6,6 +6,8 @@
 // - createModelClient over modelConfigFromEnv (Anthropic or Bedrock; never called in tests);
 // - enqueueSend from @mr-agent/db (owned by S2). It may not be built yet: the import is dynamic, and a missing
 //   or incomplete module fails clearly at startup with no draft requests served - and no send is ever made.
+// - the promise-due queue (REDIS_URL, plan 8.2 step 7) via createPromiseQueue from ./promise-queue: required
+//   outside fake mode; closed with the service. In fake mode it is a no-op (no Redis, no network).
 // - a fake mode for local smoke tests (BRAIN_FAKE=1): a model client that refuses every call, no network.
 //
 // Logs carry ids and codes only (CONTRACTS 1.7): never message text, phone numbers, tokens or error messages.
@@ -14,6 +16,7 @@ import type { DraftRequest, DraftResult } from '@mr-agent/shared';
 import { PORTS } from '@mr-agent/shared';
 import type { EnqueueSend, ModelClient } from '@mr-agent/brain';
 import { createBrainServer, consoleLogger, redactToken, type BrainLogger, type BrainServer } from './server';
+import { createPromiseQueue, type PromiseQueue } from './promise-queue';
 
 export interface MainDeps {
   env: Record<string, string | undefined>;
@@ -24,11 +27,13 @@ export interface MainDeps {
   dbModule?: Record<string, unknown>;
   /** Test seam: replaces the dynamic `import('@mr-agent/db')` (used when `dbModule` is not given). */
   importer?: () => Promise<unknown>;
+  /** Test seam: replaces the Redis-backed promise-due queue (used when `BRAIN_FAKE=1` is not set). */
+  promiseQueue?: PromiseQueue;
 }
 
 /** Fixed error codes so startup failures can be logged without any error text. */
 export type StartupErrorCode =
-  | 'missing_token' | 'missing_database_url' | 'db_module_missing' | 'enqueue_send_missing';
+  | 'missing_token' | 'missing_database_url' | 'missing_redis_url' | 'db_module_missing' | 'enqueue_send_missing';
 
 export class StartupError extends Error {
   readonly code: StartupErrorCode;
@@ -109,11 +114,19 @@ export async function startBrain(deps: MainDeps): Promise<BrainApp> {
   const url = env.APP_DATABASE_URL;
   if (!url) throw new StartupError('missing_database_url');
 
-  // 3. enqueueSend from S2, loaded dynamically: the pipeline package may not be built yet.
+  // 3. The promise-due queue (plan 8.2 step 7): brain -> workers over Redis. Outside fake mode REDIS_URL is
+  //    required; an unreachable Redis fails startup here (createPromiseQueue throws), never halfway.
+  const redisUrl = env.REDIS_URL;
+  if (!fake && !redisUrl) throw new StartupError('missing_redis_url');
+  const promiseQueue: PromiseQueue | null = fake
+    ? null
+    : deps.promiseQueue ?? await createPromiseQueue(redisUrl!);
+
+  // 4. enqueueSend from S2, loaded dynamically: the pipeline package may not be built yet.
   const dbModule = deps.dbModule ?? (fake ? {} : await loadDbModule(deps.importer));
   const enqueueSend = fake ? null : resolveEnqueueSend(dbModule);
 
-  // 4. The brain pipeline and the model client (real settings from the environment; never called in tests).
+  // 5. The brain pipeline and the model client (real settings from the environment; never called in tests).
   const brain = await import('@mr-agent/brain');
   const model: ModelClient = deps.model ?? (fake
     ? { async call() { log.error('brain.fake_model_called'); throw new Error('fake model'); } }
@@ -124,10 +137,14 @@ export async function startBrain(deps: MainDeps): Promise<BrainApp> {
   // A pool error has no request to answer; log the class only and keep serving.
   pool.on('error', () => log.error('brain.pool_error'));
 
-  // The workers' promise-due queue (S2, Redis) is not built yet: record the job, never drop it silently.
+  // The workers' promise-due queue: real in every non-fake start; in fake mode record only, never drop silently.
   const enqueuePromiseDue = async (job: { accountId: string; promiseId: string }, delayMs: number) => {
-    log.info('brain.promise_due_not_scheduled', { accountId: job.accountId, promiseId: job.promiseId, delayMs });
-    return { scheduled: false };
+    if (!promiseQueue) {
+      log.info('brain.promise_due_not_scheduled', { accountId: job.accountId, promiseId: job.promiseId, delayMs });
+      return { scheduled: false };
+    }
+    await promiseQueue.enqueuePromiseDue({ accountId: job.accountId, promiseId: job.promiseId }, delayMs);
+    return { scheduled: true };
   };
 
   const draft = (req: DraftRequest) => draftReplyWith(pool, req, { model, enqueueSend, enqueuePromiseDue, brain });
@@ -147,6 +164,8 @@ export async function startBrain(deps: MainDeps): Promise<BrainApp> {
     async close() {
       await service.close();
       await pool.end();
+      // Close the Redis connection last: a failing queue close must not keep the pool open.
+      if (promiseQueue) await promiseQueue.close().catch(() => undefined);
     },
   };
 }
