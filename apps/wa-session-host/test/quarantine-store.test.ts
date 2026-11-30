@@ -2,7 +2,9 @@
 // batches and live messages are held in quarantine while wa_sessions.privacy_done is false, the picker
 // lists the chats merged across batches, and release() files them as history oldest-first, drops private
 // chats (also under the person's other id), applies retention, then deletes the objects and rows and sets
-// privacy_done. Re-running after a crash writes no duplicates; batches past 72 hours are deleted.
+// privacy_done. Re-running after a crash writes no duplicates; batches past 72 hours are deleted only
+// (never setting privacy_done). A chosen private chat is private from the chosen ids before any ingest,
+// even with no chats row yet, and storeLive fails closed when the session row is missing.
 // Offline: local Postgres 55432, Redis 6379, S3 :9000 (unique prefix, bucket created here). Never logs
 // message text; this test writes no files.
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
@@ -216,7 +218,86 @@ describe('quarantine store (4.5)', () => {
     expect(out.deleted).toBe(1);
     expect((await tx(c => c.query('SELECT 1 FROM quarantine_batches WHERE session_id = $1 AND batch = $2', [A.sessionId, batch]))).rows.length).toBe(0);
     await expect(s3.store.get(s3.keyFor(A.accountId, A.sessionId, batch))).rejects.toThrow();
-    // Nothing left in quarantine: the picker is over, so live messages stop being held.
+    // Purging only deletes: the picker is NOT over, so privacy_done stays false and only release() may set it.
+    expect((await tx(c => c.query<{ done: boolean }>('SELECT privacy_done AS done FROM wa_sessions WHERE id = $1', [A.sessionId]))).rows[0].done).toBe(false);
+  });
+
+  it('a chosen private chat with no chats row yet is never ingested and gets a chats row', async () => {
+    clock = new Date();
+    const nowSec = NOW_SEC();
+    const PNL = '971509990000@s.whatsapp.net';    // chosen private by phone
+    const LIDL = '900000000333@lid';               // its person's linked LID: messages arrive under it
+    await tx(c => c.query('UPDATE wa_sessions SET privacy_done = false WHERE id = $1', [A.sessionId]));
+    // The person is linked LID <-> phone, but neither id has a chats row yet (mid-onboarding).
+    await tx(async c => {
+      const p = await c.query<{ id: string }>('INSERT INTO persons (account_id) VALUES ($1) RETURNING id', [A.accountId]);
+      await c.query(
+        `INSERT INTO person_identities (account_id, session_id, jid, kind, person_id)
+         VALUES ($1, $2, $3, 'pn', $4), ($1, $2, $5, 'lid', $4)`,
+        [A.accountId, A.sessionId, PNL, p.rows[0].id, LIDL]);
+    });
+    const { batch } = await tx(async c => s3.put(c, keys, ctx(), 'history', [
+      msg(300, LIDL, nowSec - 1000, false, PNL, LIDL),
+      msg(301, LIDL, nowSec - 900, false, PNL, LIDL),
+    ]));
+
+    const r = await qs.release(tenant, ctx(), [PNL, LIDL], []);
+    expect(r.failed).toBe(0);
+    expect(r.inserted).toBe(0);
+
+    // No message of the private person is stored, under either id; the chat row exists and is private.
+    const stored = await tx(c => c.query<{ jid: string }>(
+      `SELECT c.jid FROM messages m JOIN chats c ON c.id = m.chat_id
+        WHERE c.session_id = $1 AND c.jid = ANY($2::text[])`,
+      [A.sessionId, [PNL, LIDL]]));
+    expect(stored.rows.length).toBe(0);
+    const privacy = async (jid: string) =>
+      (await tx(c => c.query<{ privacy: string }>('SELECT privacy FROM chats WHERE session_id = $1 AND jid = $2', [A.sessionId, jid]))).rows[0]?.privacy;
+    expect(await privacy(PNL)).toBe('private');
+    expect(await privacy(LIDL)).toBe('private');
+    // Batch gone, picker finished.
+    expect((await tx(c => c.query('SELECT 1 FROM quarantine_batches WHERE session_id = $1 AND batch = $2', [A.sessionId, batch]))).rows.length).toBe(0);
+
+    // And later live messages for that person can no longer be filed: the gate sees the new chats rows.
+    const list = new PrivateChatList(redis, A.sessionId, 60, PREFIX);
+    const entries = await tx(c => list.entries(c));
+    expect(entries.find(e => e.jid === PNL)?.private).toBe(true);
+    expect(entries.find(e => e.jid === LIDL)?.private).toBe(true);
+  });
+
+  it('a failed delete after the committed ingest leaves the batch to be re-run with no duplicates', async () => {
+    clock = new Date();
+    await tx(c => c.query('UPDATE wa_sessions SET privacy_done = false WHERE id = $1', [A.sessionId]));
+    await tx(async c => s3.put(c, keys, ctx(), 'history', [msg(400, DM, NOW_SEC() - 5 * DAY)]));
+    const count = async () =>
+      (await tx(c => c.query<{ n: number }>('SELECT count(*)::int AS n FROM messages'))).rows[0].n;
+    const before = await count();
+
+    // The S3 delete fails: the ingest must already have committed, and the batch must stay in quarantine.
+    const del = s3.store.delete;
+    s3.store.delete = async () => { throw new Error('s3 down'); };
+    let first: Awaited<ReturnType<QuarantineStore['release']>>;
+    try {
+      first = await qs.release(tenant, ctx(), [PN, LID2], [PN2]);
+    } finally {
+      s3.store.delete = del;
+    }
+    expect(first.failed).toBe(1);
+    expect(await count()).toBe(before + 1);   // the message survived the failed delete
+    expect((await tx(c => c.query('SELECT 1 FROM quarantine_batches WHERE session_id = $1', [A.sessionId]))).rows.length).toBe(1);
+    expect((await tx(c => c.query<{ done: boolean }>('SELECT privacy_done AS done FROM wa_sessions WHERE id = $1', [A.sessionId]))).rows[0].done).toBe(false);
+
+    // Re-run: re-ingesting writes no duplicate, then the batch is deleted and the picker finishes.
+    const again = await qs.release(tenant, ctx(), [PN, LID2], [PN2]);
+    expect(again).toEqual({ batches: 1, inserted: 0, skipped: 1, failed: 0 });
+    expect(await count()).toBe(before + 1);
+    expect((await tx(c => c.query('SELECT 1 FROM quarantine_batches WHERE session_id = $1', [A.sessionId]))).rows.length).toBe(0);
     expect((await tx(c => c.query<{ done: boolean }>('SELECT privacy_done AS done FROM wa_sessions WHERE id = $1', [A.sessionId]))).rows[0].done).toBe(true);
+  });
+
+  it('fails closed: storeLive throws when the session row is not found', async () => {
+    clock = new Date();
+    const missing = { accountId: A.accountId, sessionId: '00000000-0000-4000-8000-000000000000' };
+    await expect(tx(c => qs.storeLive(c, missing, [msg(500, DM, NOW_SEC())]))).rejects.toThrow();
   });
 });
