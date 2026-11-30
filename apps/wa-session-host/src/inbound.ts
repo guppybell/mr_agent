@@ -156,6 +156,11 @@ export class Inbound {
   #mediaChain: Promise<unknown> = Promise.resolve();
   /** Messages in arrival order: each store starts only when the previous one has finished. */
   #chatChain: Map<string, Promise<void>> = new Map();
+  /**
+   * The queue key each jid has been seen under (a person's LID and phone id share one), so a message
+   * arriving under the other id of the same person takes its place in the same queue (plan 4.7, 8.2).
+   */
+  #personKeys: Map<string, string> = new Map();
   /** The running store per message, so a retried delivery waits for it instead of racing it. */
   #pending: Map<string, Pending> = new Map();
   #unsub: (() => void) | null = null;
@@ -240,9 +245,75 @@ export class Inbound {
    * await the engine handler, so stores are serialised per chat: a later message of the same chat waits
    * for the earlier one and then takes the next seq. A privacy-check failure is never retried: fail
    * closed, the message is dropped and never stored.
+   *
+   * Order is reserved synchronously on call (8.2 keep order): before the gate's first await, the message
+   * takes its place in its chat's queue, so a later arrival (whose gate may be faster) can never overtake
+   * it. The gate itself still runs, in its own transaction and with no retry, before anything is stored.
    */
   async handleMessage(m: NormalizedMessage, src: { source: 'live' | 'history'; raw?: unknown }): Promise<InboundHandleResult> {
     const dm = !m.isGroup && !m.fromMe;
+    // A resent message is answered by its own running store (this also keeps its place, so it never
+    // overtakes another one). Everything before the first await in this method runs synchronously.
+    const running = this.#pending.get(m.waId);
+    if (running) return await running.done;
+
+    // Per-chat arrival order: the store starts only when the chat's previous one (and this message's own
+    // gate) has finished. A person's LID and phone id are one queue: a message under the phone id waits
+    // for the one under the LID that arrived first, or both would claim a seq in gate-finish order.
+    const done = this.#enqueue(m, dm, () => this.#gatedStore(m, src, dm));
+    this.#pending.set(m.waId, { waMessageId: m.waId, done });
+    void done.then(
+      () => { if (this.#pending.get(m.waId)?.done === done) this.#pending.delete(m.waId); },
+      () => { if (this.#pending.get(m.waId)?.done === done) this.#pending.delete(m.waId); },
+    );
+    return await done;
+  }
+
+  /**
+   * Reserves one message's place in the order, synchronously. It waits for every tail its order keys hold
+   * now (one person's ids share the `dm:` key of that person) and its tail replaces them, so anything
+   * arriving later queues behind it. The tail also covers the gate, so the next message of a chat is not
+   * gated (nor stored) before this one's answer is known.
+   */
+  #enqueue(m: NormalizedMessage, dm: boolean, work: () => Promise<InboundHandleResult>): Promise<InboundHandleResult> {
+    // Groups and the agent's own messages keep their own chat queues; a dm is ordered per person.
+    const ids = dm
+      ? [...new Set([m.chatJid, m.senderJid, m.senderAltJid].filter((j): j is string => typeof j === 'string'))]
+      : [];
+    const primary = dm ? this.#personRoot(ids) : `${m.isGroup ? 'group' : 'chat'}:${m.chatJid}`;
+    const keys = new Set([primary, ...(dm ? ids.map(j => `dm:${j}`) : [])]);
+    if (dm) for (const j of ids) this.#personKeys.set(j, primary);
+    const prevs = [...keys].map(k => this.#chatChain.get(k) ?? Promise.resolve());
+    const done = Promise.all(prevs).then(work);
+    const tail = done.then(() => { this.#release(tail); }, () => { this.#release(tail); });
+    for (const k of keys) this.#chatChain.set(k, tail);
+    return done;
+  }
+
+  /**
+   * The queue key of one person (plan 4.7: one person, a LID and a phone id). The first queue one of the
+   * message's ids was seen under wins, so a message that arrives under the other id of a person already
+   * queued takes its place behind it instead of claiming a seq first.
+   */
+  #personRoot(ids: string[]): string {
+    for (const j of ids) {
+      const root = this.#personKeys.get(j);
+      if (root) return root;
+    }
+    return `dm:${ids[0]}`;
+  }
+
+  /** Forgets a finished tail (when nothing newer took its place). */
+  #release(tail: Promise<void>): void {
+    for (const [k, t] of this.#chatChain) if (t === tail) this.#chatChain.delete(k);
+  }
+
+  /** The privacy gate, then the store with retries, in the place already reserved by handleMessage. */
+  async #gatedStore(
+    m: NormalizedMessage,
+    src: { source: 'live' | 'history'; raw?: unknown },
+    dm: boolean,
+  ): Promise<InboundHandleResult> {
     try {
       // Step 1: the gate, in its own transaction and with no retry. A chat with no row of its own is
       // checked under every id it may have (the person's LID and phone id), so a private chat cannot slip
@@ -262,28 +333,7 @@ export class Inbound {
       console.warn('inbound: privacy gate failed, message dropped', m.waId, errorName(e));
       return { status: 'error' };
     }
-
-    // A resent message waits for its own running store (never two in flight for one id) and is the same
-    // answer to the caller.
-    const running = this.#pending.get(m.waId);
-    if (running) return await running.done;
-
-    // Per-chat arrival order: the store starts only when the chat's previous one has finished, so seq
-    // follows arrival even without awaiting at the call site.
-    const chatKey = dm ? m.chatJid : `${m.isGroup ? 'group' : 'chat'}:${m.chatJid}`;
-    const prev = this.#chatChain.get(chatKey) ?? Promise.resolve();
-    const done = prev.then(() => this.#storeWithRetry(m, src));
-    const tail = done.then(() => undefined, () => undefined);
-    this.#chatChain.set(chatKey, tail);
-    void tail.then(() => {
-      if (this.#chatChain.get(chatKey) === tail) this.#chatChain.delete(chatKey);
-    });
-    this.#pending.set(m.waId, { waMessageId: m.waId, done });
-    void done.then(
-      () => { if (this.#pending.get(m.waId)?.done === done) this.#pending.delete(m.waId); },
-      () => { if (this.#pending.get(m.waId)?.done === done) this.#pending.delete(m.waId); },
-    );
-    return await done;
+    return await this.#storeWithRetry(m, src);
   }
 
   /** Waits for every queued message store (tests and graceful stop). */
