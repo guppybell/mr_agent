@@ -29,6 +29,8 @@ export interface MainDeps {
   importer?: () => Promise<unknown>;
   /** Test seam: replaces the Redis-backed promise-due queue (used when `BRAIN_FAKE=1` is not set). */
   promiseQueue?: PromiseQueue;
+  /** Test seam: fixed port for the HTTP service; 0 = any free port. Default: BRAIN_PORT env or PORTS.brain. */
+  port?: number;
 }
 
 /** Fixed error codes so startup failures can be logged without any error text. */
@@ -153,7 +155,7 @@ export async function startBrain(deps: MainDeps): Promise<BrainApp> {
     token,
     draft,
     host: '127.0.0.1',
-    port: env.BRAIN_PORT ? Number(env.BRAIN_PORT) : PORTS.brain,
+    port: deps.port ?? (env.BRAIN_PORT ? Number(env.BRAIN_PORT) : PORTS.brain),
     logger: log,
   });
   const { port } = await service.listen();
