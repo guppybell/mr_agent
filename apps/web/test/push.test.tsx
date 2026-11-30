@@ -10,7 +10,8 @@
 // Test setup follows smoke.test.tsx (cleanup + a signed-in token store).
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { cleanup, render, screen } from '@testing-library/react';
 import { getApi } from '../src/lib/client';
 // The card imports '../lib/push' itself; inlining the library keeps both imports on ONE module
@@ -94,11 +95,15 @@ beforeEach(() => {
 
 // ---------------------------------------------------------------- manifest and icon
 
+// Files under public/ are resolved from THIS test file's folder, never from the working directory,
+// so the suite runs from any cwd. (Under vitest's jsdom environment import.meta.url is the file's own URL.)
+const publicDir = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'public');
+
 describe('PWA manifest and icon', () => {
-  const read = (p: string) => readFileSync(resolve(process.cwd(), p), 'utf8');
+  const read = (p: string) => readFileSync(resolve(publicDir, p), 'utf8');
 
   it('is installable: name, standalone display, start_url, scope and an icon', () => {
-    const m = JSON.parse(read('apps/web/public/manifest.webmanifest'));
+    const m = JSON.parse(read('manifest.webmanifest'));
     expect(typeof m.name).toBe('string');
     expect(m.name.length).toBeGreaterThan(0);
     expect(m.short_name).toBeTruthy();
@@ -110,10 +115,10 @@ describe('PWA manifest and icon', () => {
   });
 
   it('is black and white only', () => {
-    const m = JSON.parse(read('apps/web/public/manifest.webmanifest'));
+    const m = JSON.parse(read('manifest.webmanifest'));
     expect(m.theme_color).toBe('#000000');
     expect(m.background_color).toBe('#ffffff');
-    const icon = read('apps/web/public/icon.svg');
+    const icon = read('icon.svg');
     expect(icon.startsWith('<svg')).toBe(true);
     expect(icon).toContain('fill="#000000"');
     expect(icon).toContain('fill="#ffffff"');
@@ -123,7 +128,7 @@ describe('PWA manifest and icon', () => {
   });
 
   it('has a share_target that accepts .txt and .zip exports', () => {
-    const m = JSON.parse(read('apps/web/public/manifest.webmanifest'));
+    const m = JSON.parse(read('manifest.webmanifest'));
     const st = m.share_target;
     expect(st.method).toBe('POST');
     expect(st.enctype).toBe('multipart/form-data');
@@ -141,7 +146,7 @@ describe('service worker (public/sw.js)', () => {
     const handlers = new Map<string, Listener>();
     const shown: Array<{ title: string; options: Record<string, unknown> }> = [];
     const dispatch = (chunks: string[]) => chunks.shift();
-    const body = readFileSync(resolve(process.cwd(), 'apps/web/public/sw.js'), 'utf8');
+    const body = readFileSync(resolve(publicDir, 'sw.js'), 'utf8');
     const self = {
       addEventListener: (type: string, fn: Listener) => handlers.set(type, fn),
       registration: {
