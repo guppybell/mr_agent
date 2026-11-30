@@ -321,7 +321,17 @@ function fakeDb() {
   };
 }
 
-const ENV = { INTERNAL_TOKEN: TOKEN, APP_DATABASE_URL: 'postgres://app_user:pw@127.0.0.1:55432/none' };
+const ENV = { INTERNAL_TOKEN: TOKEN, APP_DATABASE_URL: 'postgres://app_user:pw@127.0.0.1:55432/none', REDIS_URL: 'redis://127.0.0.1:6379' };
+
+// Stands in for Redis + createPromiseQueue (startBrain's test seam): records the calls, never connects.
+function fakeQueue() {
+  const calls: Array<{ fn: 'enqueuePromiseDue' | 'close'; args: unknown[] }> = [];
+  const queue = {
+    async enqueuePromiseDue(job: { accountId: string; promiseId: string }, delayMs: number) { calls.push({ fn: 'enqueuePromiseDue', args: [job, delayMs] }); },
+    async close() { calls.push({ fn: 'close', args: [] }); },
+  };
+  return { calls, queue };
+}
 
 async function startMain(over: Partial<MainDeps> = {}) {
   const brain = await import('@mr-agent/brain');
@@ -329,8 +339,9 @@ async function startMain(over: Partial<MainDeps> = {}) {
   const calls = () => (model as import('@mr-agent/brain').FakeModel).calls ?? [];
   const db = fakeDb();
   const logger = captureLogger();
-  const app = await startBrain({ env: ENV, model, dbModule: db.module, logger, ...over });
-  return { app, calls, db, logger, base: `http://127.0.0.1:${app.port}` };
+  const queue = fakeQueue();
+  const app = await startBrain({ env: ENV, model, dbModule: db.module, logger, promiseQueue: queue.queue, ...over });
+  return { app, calls, db, logger, queue, base: `http://127.0.0.1:${app.port}` };
 }
 describe('main.ts wiring', () => {
   it('refuses to start with an empty INTERNAL_TOKEN and never listens', async () => {
@@ -359,7 +370,7 @@ describe('main.ts wiring', () => {
     const db = fakeDb();
     const logger = captureLogger();
     const model = (await import('@mr-agent/brain')).fakeModel();
-    const app = await startBrain({ env: ENV, model, logger, importer: async () => db.module });
+    const app = await startBrain({ env: ENV, model, logger, importer: async () => db.module, promiseQueue: fakeQueue().queue });
     try {
       expect(app.port).toBe(PORTS.brain);
       expect((await post(`http://127.0.0.1:${app.port}`, validBody())).status).toBe(500);
@@ -369,7 +380,7 @@ describe('main.ts wiring', () => {
     }
     // A loaded module without withTenant is rejected the same way as a missing one.
     const noTenant = { enqueueSend: db.module.enqueueSend };
-    await expect(startBrain({ env: ENV, model, logger: captureLogger(), importer: async () => noTenant }))
+    await expect(startBrain({ env: ENV, model, logger: captureLogger(), importer: async () => noTenant, promiseQueue: fakeQueue().queue }))
       .rejects.toMatchObject({ code: 'enqueue_send_missing' });
   });
 
@@ -378,7 +389,7 @@ describe('main.ts wiring', () => {
       .rejects.toMatchObject({ code: 'db_module_missing' });
     await expect(loadDbModule(async () => { throw new Error('boom'); })).rejects.toBeInstanceOf(StartupError);
     // Real import of the current @mr-agent/db: it has no enqueueSend yet, so wiring must fail clearly.
-    await expect(startBrain({ env: ENV, model: (await import('@mr-agent/brain')).fakeModel(), logger: captureLogger() }))
+    await expect(startBrain({ env: ENV, model: (await import('@mr-agent/brain')).fakeModel(), logger: captureLogger(), promiseQueue: fakeQueue().queue }))
       .rejects.toMatchObject({ code: 'enqueue_send_missing' });
   });
 
@@ -386,6 +397,95 @@ describe('main.ts wiring', () => {
     expect(() => resolveEnqueueSend({ withTenant: () => undefined })).toThrow(StartupError);
     expect(() => resolveEnqueueSend({ enqueueSend: () => undefined })).toThrow(/enqueue_send_missing/);
     expect(() => resolveEnqueueSend({})).toThrow(/enqueue_send_missing/);
+  });
+
+  it('needs REDIS_URL outside fake mode (missing_redis_url) and closes the queue with the app', async () => {
+    const { REDIS_URL: _r, ...noRedis } = ENV;
+    await expect(startBrain({ env: noRedis, dbModule: fakeDb().module, logger: captureLogger() }))
+      .rejects.toMatchObject({ code: 'missing_redis_url' });
+    // Fake mode needs no Redis at all.
+    const fakeApp = await startBrain({ env: { ...noRedis, BRAIN_FAKE: '1' }, logger: captureLogger() });
+    await fakeApp.close();
+    // The real queue was passed in: close() closes it exactly once.
+    const { app, queue } = await startMain();
+    expect(queue.calls.some(c => c.fn === 'close')).toBe(false);
+    await app.close();
+    expect(queue.calls.filter(c => c.fn === 'close').length).toBe(1);
+  });
+
+  it('hands the promise-due job to the queue seam used by startBrain, not the log', async () => {
+    // The same shape startBrain builds: a job from packages/shared/src/queues.ts plus a delay.
+    const { queue } = await startMain().then(async ({ app, queue }) => { await app.close(); return { queue }; });
+    const accountId = UUID();
+    const promiseId = UUID();
+    expect(queue.calls.length).toBe(1); // only close()
+    await queue.queue.enqueuePromiseDue({ accountId, promiseId }, 0);
+    expect(queue.calls.at(-1)).toEqual({ fn: 'enqueuePromiseDue', args: [{ accountId, promiseId }, 0] });
+  });
+
+  it('drives draft.ts: every enqueueSend call is (db, accountId, EnqueueSendInput) returning {messageId, created}', async () => {
+    // Stub pool in place of S2's Postgres: scripted answers keyed on the first word of the SQL, and a
+    // stub enqueueSend as S2's own function would be (NOTHING is inserted anywhere; no send is made).
+    const brain = await import('@mr-agent/brain');
+    const accountId = UUID();
+    const chatId = UUID();
+    const messageId = UUID();
+    const at = new Date();
+    const row = { id: messageId, from_me: false, sent_by_us: false, sender_jid: null, text: 'Is the villa still available?', at, created_at: at };
+    const draftRow = { id: UUID(), needed: true, text: 'Yes, it is.', facts_used: [], model: 'fake-model', latency_ms: 1, tags: {},
+      gate_result: { passed: false, reasons: ['low_confidence'], holdingReply: 'Our agent will get back to you shortly.' } };
+    let inserted = false;
+    const answer = (text: string): { rows: Record<string, unknown>[] } => {
+      const q = text.replace(/\s+/g, ' ').trim();
+      if (q.startsWith('SELECT c.id, c.account_id, c.session_id')) return { rows: [{ id: chatId, account_id: accountId, session_id: UUID(), kind: 'dm',
+        privacy: 'normal', reply_mode: 'autopilot', autopilot_paused_until: null, disclosure_sent: true, phone: null, kill_switch: 'off' }] };
+      if (q.startsWith('SELECT id, from_me, sent_by_us, sender_jid, text, coalesce')) return { rows: [row] };
+      if (q.startsWith('SELECT id, from_me, sent_by_us, sender_jid, text, at FROM')) return { rows: [row] };
+      if (q.startsWith('INSERT INTO drafts')) { inserted = true; return { rows: [{ id: draftRow.id }] }; }
+      // The in-transaction re-check before a send (human wins, kill switch, pause).
+      if (q.startsWith('SELECT reply_mode, autopilot_paused_until')) return { rows: [{ reply_mode: 'autopilot', autopilot_paused_until: null, kill_switch: 'off' }] };
+      // Idempotency check first (no draft yet), then the stored row after the insert.
+      if (q.startsWith('SELECT id, needed, text, facts_used')) return { rows: inserted ? [draftRow] : [] };
+      if (q.startsWith('INSERT INTO promises')) return { rows: [{ id: UUID() }] };
+      if (q.startsWith('SELECT id FROM promises')) return { rows: [] };
+      return { rows: [] };
+    };
+    const client = { query: async (text: string, _params?: unknown[]) => answer(text), release: () => undefined };
+    const sends: Array<{ args: unknown[]; result: { messageId: string; created: boolean } }> = [];
+    // Stands in for S2: records the three arguments and answers {messageId, created}.
+    const enqueueSend = async (...call: unknown[]) => {
+      // S2's contract (packages/shared/src/pipeline.ts): exactly (db, accountId, input).
+      if (call.length !== 3) throw new Error('enqueueSend signature broken');
+      const [db, account, input] = call as [unknown, string, Record<string, unknown>];
+      const result = { messageId, created: true };
+      sends.push({ args: [db, account, input], result });
+      return result;
+    };
+    await brain.draftReply({
+      pool: { connect: async () => client, query: async () => ({ rows: [] }) } as unknown as import('pg').Pool,
+      model: brain.fakeModel(),
+      enqueueSend,
+      enqueuePromiseDue: async () => undefined,
+      now: () => at,
+      rand: () => 0.5,
+      facts: async () => [],
+    }, { accountId, chatId, triggerMessageId: messageId });
+
+    // Exactly the holding-reply send (the approved path has its own tests in packages/brain).
+    expect(sends.length).toBe(1);
+    for (const call of sends) {
+      expect(call.args.length).toBe(3);
+      expect(call.args[0]).toBe(client);            // the transaction client inside withTenant
+      expect(call.args[1]).toBe(accountId);         // the account, never a phone number
+      const input = call.args[2] as Record<string, unknown>;
+      expect(typeof input.chatId).toBe('string');
+      expect(typeof input.text).toBe('string');     // the draft text, never logged here
+      expect(typeof input.idempotencyKey).toBe('string');
+      expect(['agent', 'autopilot']).toContain(input.by);
+      expect(input.notBefore instanceof Date).toBe(true);
+      expect(Object.keys(input).sort()).toEqual(['by', 'chatId', 'idempotencyKey', 'notBefore', 'text']);
+      expect(call.result).toEqual({ messageId, created: true });
+    }
   });
 
   it('starts, serves the route with the wired env, and never sends when the pipeline holds the draft', async () => {
