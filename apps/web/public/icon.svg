@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <!-- Black square, white "M" and a white dot: black and white only (decision D3, BUILD-PLAN §7). -->
+  <rect width="512" height="512" fill="#000000"/>
+  <text x="256" y="300" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif"
+        font-size="240" font-weight="700" fill="#ffffff" text-anchor="middle">M</text>
+  <circle cx="380" cy="360" r="34" fill="#ffffff"/>
+</svg>
