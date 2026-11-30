@@ -14,7 +14,7 @@ Branch `claude/brave-cray-042bd7`. Nothing pushed or merged.
 - `terraform validate` never ran: Terraform is not installed. check.mjs only parses the .tf text (39 checks).
 - ops/ and runbooks are checked by their own worker-written scripts; no promtool/amtool run; not human-reviewed.
 
-## Tests (run 2026-11-30, before the two chaos fix attempts)
+## Tests (2026-11-30; unit tests re-run after the chaos fix attempts, same result)
 - 137/137 pass (waha, soak, chaos offline, RLS) + type checks. infra, ops, runbook checks pass.
 - Soak fake run, 60 sim-minutes, 3 profiles: PASS, 2027 sent/stored, 0 missed/duplicated/out of order.
 
