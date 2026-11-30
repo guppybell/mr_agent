@@ -16,7 +16,8 @@ API
        -> 200 {text, tables: [{headers, rows, page?}], pages, title}
        -> 400 bad request (undecodable file name), 401 bad token, 411 no length,
           413 over MAX_BYTES, 415 unsupported type, 422 parse failed, 500 internal,
-          503 engine unavailable, 504 parse timeout.
+          503 engine unavailable, 503 {error:'busy'} when MAX_CONCURRENT parses are already
+          running, 504 parse timeout, 408 a client that stalled mid-request past READ_TIMEOUT.
 
 Security rules (docs/CONTRACTS.md sections 1 and 5):
   - the token is compared in constant time (`hmac.compare_digest`) and the service refuses to start
@@ -49,6 +50,8 @@ DEFAULT_PORT = 4500          # PORTS.docParser
 DEFAULT_HOST = "127.0.0.1"   # loopback only: the API calls us from the same network
 DEFAULT_MAX_BYTES = 50 * 1024 * 1024
 DEFAULT_TIMEOUT = 120.0      # seconds of engine work before we answer 504
+DEFAULT_READ_TIMEOUT = 30.0  # seconds a client may stall mid-request before the socket times out
+DEFAULT_MAX_CONCURRENT = 2   # parses allowed to run (and queue) at once; the rest get 503
 
 # Types we accept at all (anything else is 415). The body must also match the type (see
 # detect_suffix): PDF by magic bytes, docx/xlsx/pptx by their zip magic, images by their magic.
@@ -159,11 +162,20 @@ def unavailable_engine() -> Engine:
     return _Unavailable()  # type: ignore[return-value]
 
 
+def fake_allowed() -> bool:
+    """The fake engine is opt-in: DOC_PARSER_ALLOW_FAKE=1 must be set explicitly.
+
+    The old rule (NODE_ENV unset/test/development) meant a production boot with
+    DOC_PARSER_ENGINE=fake silently served fake parses; now anything else is refused.
+    """
+    return os.environ.get("DOC_PARSER_ALLOW_FAKE", "").strip() == "1"
+
+
 def build_engine(engine: str | None = None) -> Engine:
-    """`engine` env: 'docling' (default), 'fake' (dev only), anything else -> unavailable."""
+    """`engine` env: 'docling' (default), 'fake' (dev only, needs DOC_PARSER_ALLOW_FAKE=1)."""
     choice = (engine or os.environ.get("DOC_PARSER_ENGINE") or "docling").strip().lower()
     if choice == "fake":
-        if os.environ.get("NODE_ENV", "") not in ("test", "development", ""):
+        if not fake_allowed():
             log("engine_refused", reason="fake_not_allowed")
             return unavailable_engine()
         return FakeEngine()  # type: ignore[return-value]
@@ -204,15 +216,34 @@ def _safe_int(value: object, default: int) -> int:
 
 
 def make_handler(engine: Engine, token: str, max_bytes: int = DEFAULT_MAX_BYTES,
-                 timeout: float = DEFAULT_TIMEOUT) -> type[BaseHTTPRequestHandler]:
+                 timeout: float = DEFAULT_TIMEOUT, read_timeout: float = DEFAULT_READ_TIMEOUT,
+                 max_concurrent: int = DEFAULT_MAX_CONCURRENT) -> type[BaseHTTPRequestHandler]:
     """Build the handler class. Everything it needs is bound here, so tests start extra servers."""
 
     expected = token.encode("utf-8")
+    # Passing max_concurrent=None (from make_server) means "take the env, else the default".
+    if max_concurrent is None:
+        max_concurrent = _safe_int(os.environ.get("MAX_CONCURRENT"), DEFAULT_MAX_CONCURRENT)
+    max_concurrent = max(1, int(max_concurrent))
+    # Held from just before the engine thread starts until it really finishes (or is abandoned
+    # after a 504). Bounded by max_concurrent, and a thread that never lets go still ends with the
+    # process, so a single parse leak is a warning, not an outage.
+    slots = threading.BoundedSemaphore(max_concurrent)
+    slots_state = {"busy": 0}
+    slots_lock = threading.Lock()
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "mr-agent-doc-parser/0.1"
         sys_version = ""
         protocol_version = "HTTP/1.1"
+        timeout = read_timeout  # socket read timeout: a stalled upload cannot pin a thread
+
+        def setup(self) -> None:
+            super().setup()
+            try:
+                self.connection.settimeout(read_timeout)
+            except OSError:
+                pass
 
         # -- responses -----------------------------------------------------
         def _send_json(self, status: int, payload: dict) -> None:
@@ -228,7 +259,7 @@ def make_handler(engine: Engine, token: str, max_bytes: int = DEFAULT_MAX_BYTES,
 
         def _error(self, status: int, code: str, rid: str) -> None:
             self._send_json(status, {"error": code})
-            log("parse_rejected" if code != "rate" else "request_done",
+            log("parse_rejected" if status != 503 or code != "busy" else "request_busy",
                 id=rid, status=status, code=code)
 
         # -- logging -------------------------------------------------------
@@ -287,7 +318,10 @@ def make_handler(engine: Engine, token: str, max_bytes: int = DEFAULT_MAX_BYTES,
             if length == 0:
                 raise _BadRequest(415, "unsupported type")
 
-            body = self._read_body(length)
+            try:
+                body = self._read_body(length)
+            except (socket.timeout, TimeoutError):
+                raise _BadRequest(408, "timeout") from None
 
             # 3. type: the name is only a hint, magic bytes decide (PDF in particular).
             name = self.headers.get("x-file-name", "")
@@ -325,6 +359,9 @@ def make_handler(engine: Engine, token: str, max_bytes: int = DEFAULT_MAX_BYTES,
             if error == "failed":
                 self._error(422, "parse failed", rid)
                 return
+            if error == "busy":
+                self._error(503, "busy", rid)
+                return
             if doc is None:
                 # A late result from an engine that timed out (its thread is still running) must
                 # not be answered: the caller already has its 504 and the temp file is gone.
@@ -354,20 +391,34 @@ def make_handler(engine: Engine, token: str, max_bytes: int = DEFAULT_MAX_BYTES,
 
             The thread cannot be killed; it is a daemon, and it only holds a path inside the
             temp dir (which the caller deletes). A late result is dropped on the floor.
+            The concurrency slot is acquired before the thread starts and released when the
+            thread really ends -- also after a 504 -- so the cap counts real work only.
             """
+            if not slots.acquire(blocking=False):
+                log("parse_busy", limit=max_concurrent)
+                return None, "busy"
+            with slots_lock:
+                slots_state["busy"] += 1
             box: dict[str, object] = {}
 
             def work() -> None:
                 try:
-                    box["doc"] = engine.parse(path, suffix)
-                except EngineUnavailable:
-                    box["error"] = "unavailable"
-                except EngineError:
-                    box["error"] = "failed"
-                except BaseException:  # noqa: BLE001 - never let a thread die silently
-                    box["error"] = "failed"
+                    try:
+                        box["doc"] = engine.parse(path, suffix)
+                    except EngineUnavailable:
+                        box["error"] = "unavailable"
+                    except EngineError:
+                        box["error"] = "failed"
+                    except BaseException:  # noqa: BLE001 - never let a thread die silently
+                        box["error"] = "failed"
+                    finally:
+                        box["done"] = True
                 finally:
-                    box["done"] = True
+                    # Released only here: the request may already have answered 504 while the
+                    # engine thread kept running, and that thread still occupies its slot.
+                    with slots_lock:
+                        slots_state["busy"] -= 1
+                    slots.release()
 
             t = threading.Thread(target=work, name="doc-parser-engine", daemon=True)
             t.start()
@@ -403,9 +454,14 @@ def _rmtree(path: str) -> None:
 
 def make_server(engine: Engine, token: str, host: str = DEFAULT_HOST,
                 port: int = DEFAULT_PORT, max_bytes: int = DEFAULT_MAX_BYTES,
-                timeout: float = DEFAULT_TIMEOUT) -> ThreadingHTTPServer:
-    """A ThreadingHTTPServer bound and ready; port 0 picks a free port (tests)."""
-    handler = make_handler(engine, token, max_bytes=max_bytes, timeout=timeout)
+                timeout: float = DEFAULT_TIMEOUT, read_timeout: float = DEFAULT_READ_TIMEOUT,
+                max_concurrent: int | None = None) -> ThreadingHTTPServer:
+    """A ThreadingHTTPServer bound and ready; port 0 picks a free port (tests).
+
+    `max_concurrent=None` (the default) takes env MAX_CONCURRENT, else DEFAULT_MAX_CONCURRENT=2.
+    """
+    handler = make_handler(engine, token, max_bytes=max_bytes, timeout=timeout,
+                           read_timeout=read_timeout, max_concurrent=max_concurrent)
 
     class Server(ThreadingHTTPServer):
         daemon_threads = True
@@ -432,7 +488,14 @@ def free_port(host: str = DEFAULT_HOST) -> int:
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if "--fake" in argv:
-        engine: Engine = FakeEngine()  # type: ignore[assignment]
+        if fake_allowed():
+            engine: Engine = FakeEngine()  # type: ignore[assignment]
+        else:
+            # --fake without DOC_PARSER_ALLOW_FAKE=1 must not serve fabricated parses.
+            log("engine_refused", reason="fake_not_allowed")
+            sys.stderr.write(
+                "doc-parser: --fake needs DOC_PARSER_ALLOW_FAKE=1; refusing to start\n")
+            return 2
     else:
         engine = build_engine()
 
@@ -448,8 +511,11 @@ def main(argv: list[str] | None = None) -> int:
         port = DEFAULT_PORT
     max_bytes = _safe_int(os.environ.get("MAX_BYTES"), DEFAULT_MAX_BYTES)
     timeout = float(_safe_int(os.environ.get("PARSE_TIMEOUT"), int(DEFAULT_TIMEOUT)))
+    read_timeout = float(_safe_int(os.environ.get("READ_TIMEOUT"), int(DEFAULT_READ_TIMEOUT)))
+    max_concurrent = _safe_int(os.environ.get("MAX_CONCURRENT"), DEFAULT_MAX_CONCURRENT)
 
-    httpd = make_server(engine, token, host=host, port=port, max_bytes=max_bytes, timeout=timeout)
+    httpd = make_server(engine, token, host=host, port=port, max_bytes=max_bytes, timeout=timeout,
+                        read_timeout=read_timeout, max_concurrent=max_concurrent)
     log("listening", host=host, port=httpd.server_address[1], engine=engine.name)
     try:
         httpd.serve_forever()
