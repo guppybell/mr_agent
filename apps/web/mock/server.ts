@@ -83,7 +83,7 @@ function paged<T>(items: T[], pageSize: number, cursor: string | null): Page<T> 
   if (cursor) { start = Number.parseInt(cursor, 10); if (!Number.isFinite(start) || start < 0) start = 0; }
   const page = items.slice(start, start + pageSize);
   const nextIdx = start + page.length;
-  return { page, next: nextIdx < items.length ? String(nextIdx) : null };
+  return { items: page, next: nextIdx < items.length ? String(nextIdx) : null };
 }
 
 export async function startMockServer(opts: MockServerOptions = {}): Promise<MockServer> {
@@ -200,8 +200,9 @@ export async function startMockServer(opts: MockServerOptions = {}): Promise<Moc
     },
     verify: ({ body }) => {
       const v = body as unknown as VerifyBody;
-      if (isObj(v.passkey)) return ok(newTokenPair());
-      if (v.code !== MOCK_CODE) throw new HttpError(401, 'bad_code', 'wrong code');
+      // Discriminate the union on the presence of the passkey assertion.
+      if ('passkey' in v && isObj(v.passkey)) return ok(newTokenPair());
+      if (!('code' in v) || v.code !== MOCK_CODE) throw new HttpError(401, 'bad_code', 'wrong code');
       return ok(newTokenPair());
     },
     refresh: ({ body }) => {
@@ -269,8 +270,7 @@ export async function startMockServer(opts: MockServerOptions = {}): Promise<Moc
         if (b.lastMessageAt === null) return -1;
         return b.lastMessageAt.localeCompare(a.lastMessageAt);
       });
-      const { page, next } = paged(items, pageSize, query.get('cursor'));
-      return ok({ items: page, next } satisfies Page<ChatSummary>);
+      return ok(paged(items, pageSize, query.get('cursor')) satisfies Page<ChatSummary>);
     },
     chat: ({ params, body }) => {
       const chat = chatOf(params.id);
@@ -387,8 +387,7 @@ export async function startMockServer(opts: MockServerOptions = {}): Promise<Moc
         type: 'text', text: d.text, status: 'held', waTs: d.createdAt, edited: false, draftId: d.id,
       }));
       const rows = [...sent, ...held].sort((a, b) => (b.waTs ?? '').localeCompare(a.waTs ?? ''));
-      const { page, next } = paged(rows, pageSize, query.get('cursor'));
-      return ok({ items: page, next });
+      return ok(paged(rows, pageSize, query.get('cursor')));
     },
     libraryUpload: () => { throw notFound('not available in the mock'); },
     exportUpload: () => { throw notFound('not available in the mock'); },
