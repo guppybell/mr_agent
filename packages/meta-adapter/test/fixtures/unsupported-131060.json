@@ -1,0 +1,51 @@
+{
+  "object": "whatsapp_business_account",
+  "entry": [
+    {
+      "id": "WABA1",
+      "changes": [
+        {
+          "field": "messages",
+          "value": {
+            "messaging_product": "whatsapp",
+            "metadata": {
+              "display_phone_number": "+971 50 000 0000",
+              "phone_number_id": "PNID1"
+            },
+            "contacts": [
+              {
+                "profile": {
+                  "name": "New Lead"
+                },
+                "wa_id": "971503333333",
+                "user_id": "AE.BSUID333"
+              }
+            ],
+            "messages": [
+              {
+                "from": "971503333333",
+                "from_user_id": "AE.BSUID333",
+                "id": "wamid.UNS1",
+                "timestamp": "1764400200",
+                "type": "unsupported",
+                "unsupported": {
+                  "type": "text"
+                },
+                "errors": [
+                  {
+                    "code": 131060,
+                    "title": "This message is currently unavailable.",
+                    "message": "This message is currently unavailable.",
+                    "error_data": {
+                      "details": "first message"
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,81 @@
+{
+  "object": "whatsapp_business_account",
+  "entry": [
+    {
+      "id": "WABA1",
+      "changes": [
+        {
+          "field": "smb_message_echoes",
+          "value": {
+            "messaging_product": "whatsapp",
+            "metadata": {
+              "display_phone_number": "+971 50 000 0000",
+              "phone_number_id": "PNID1"
+            },
+            "contacts": [
+              {
+                "profile": {
+                  "name": "Sara"
+                },
+                "wa_id": "971501111111",
+                "user_id": "AE.BSUID111"
+              }
+            ],
+            "message_echoes": [
+              {
+                "from": "971500000000",
+                "to": "971501111111",
+                "to_user_id": "AE.BSUID111",
+                "id": "wamid.ECHO1",
+                "timestamp": "1764400400",
+                "type": "text",
+                "text": {
+                  "body": "Yes, viewing at 5?"
+                }
+              },
+              {
+                "from": "971500000000",
+                "to": "971501111111",
+                "id": "wamid.ECHO2",
+                "timestamp": "1764400401",
+                "type": "revoke",
+                "revoke": {
+                  "original_message_id": "wamid.ECHO1"
+                }
+              },
+              {
+                "from": "971500000000",
+                "to": "971501111111",
+                "id": "wamid.ECHO3",
+                "timestamp": "1764400402",
+                "type": "edit",
+                "edit": {
+                  "original_message_id": "wamid.ECHO0",
+                  "message": {
+                    "type": "text",
+                    "text": {
+                      "body": "Viewing at 6 instead"
+                    }
+                  }
+                }
+              },
+              {
+                "from": "971500000000",
+                "to_user_id": "AE.BSUID222",
+                "id": "wamid.ECHO4",
+                "timestamp": "1764400403",
+                "type": "image",
+                "image": {
+                  "caption": "floor plan",
+                  "mime_type": "image/png",
+                  "sha256": "s",
+                  "id": "MEDIA_E4"
+                }
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,19 @@
+{
+  "name": "@mr-agent/meta-adapter",
+  "private": true,
+  "type": "module",
+  "description": "Meta WhatsApp Cloud API channel: CloudApiAdapter (ChannelAdapter), Graph client, signed webhook plugin, 24-hour window, Embedded Signup steps, Web-to-official switch state machine.",
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc -p ."
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@mr-agent/core": "workspace:*",
+    "@mr-agent/db": "workspace:*",
+    "@mr-agent/shared": "workspace:*",
+    "fastify": "^5.12.8"
+  }
+}

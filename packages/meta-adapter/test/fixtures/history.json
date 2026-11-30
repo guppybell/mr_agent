@@ -1,0 +1,74 @@
+{
+  "object": "whatsapp_business_account",
+  "entry": [
+    {
+      "id": "WABA1",
+      "changes": [
+        {
+          "field": "history",
+          "value": {
+            "messaging_product": "whatsapp",
+            "metadata": {
+              "display_phone_number": "+971 50 000 0000",
+              "phone_number_id": "PNID1"
+            },
+            "history": [
+              {
+                "metadata": {
+                  "phase": 0,
+                  "chunk_order": 1,
+                  "progress": 40
+                },
+                "threads": [
+                  {
+                    "id": "971501111111",
+                    "context": {
+                      "wa_id": "971501111111",
+                      "user_id": "AE.BSUID111"
+                    },
+                    "messages": [
+                      {
+                        "from": "971501111111",
+                        "from_user_id": "AE.BSUID111",
+                        "id": "wamid.H1",
+                        "timestamp": "1760000000",
+                        "type": "text",
+                        "text": {
+                          "body": "Hello"
+                        },
+                        "history_context": {
+                          "status": "READ"
+                        }
+                      },
+                      {
+                        "from": "971500000000",
+                        "id": "wamid.H2",
+                        "timestamp": "1760000100",
+                        "type": "text",
+                        "text": {
+                          "body": "Hi Sara"
+                        },
+                        "history_context": {
+                          "status": "DELIVERED"
+                        }
+                      },
+                      {
+                        "from": "971501111111",
+                        "id": "wamid.H3",
+                        "timestamp": "1760000200",
+                        "type": "media_placeholder",
+                        "history_context": {
+                          "status": "READ"
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

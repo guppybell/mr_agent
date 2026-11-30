@@ -1,0 +1,134 @@
+{
+  "object": "whatsapp_business_account",
+  "entry": [
+    {
+      "id": "WABA1",
+      "changes": [
+        {
+          "field": "messages",
+          "value": {
+            "messaging_product": "whatsapp",
+            "metadata": {
+              "display_phone_number": "+971 50 000 0000",
+              "phone_number_id": "PNID1"
+            },
+            "contacts": [
+              {
+                "profile": {
+                  "name": "Sara"
+                },
+                "wa_id": "971501111111",
+                "user_id": "AE.BSUID111"
+              }
+            ],
+            "messages": [
+              {
+                "from": "971501111111",
+                "id": "wamid.IMG1",
+                "timestamp": "1764400010",
+                "type": "image",
+                "image": {
+                  "caption": "this one",
+                  "mime_type": "image/jpeg",
+                  "sha256": "abc",
+                  "id": "MEDIA_IMG1"
+                },
+                "context": {
+                  "from": "971500000000",
+                  "id": "wamid.OUT0"
+                }
+              },
+              {
+                "from": "971501111111",
+                "id": "wamid.DOC1",
+                "timestamp": "1764400011",
+                "type": "document",
+                "document": {
+                  "filename": "passport.pdf",
+                  "mime_type": "application/pdf",
+                  "sha256": "def",
+                  "id": "MEDIA_DOC1"
+                }
+              },
+              {
+                "from": "971501111111",
+                "id": "wamid.VOICE1",
+                "timestamp": "1764400012",
+                "type": "audio",
+                "audio": {
+                  "mime_type": "audio/ogg; codecs=opus",
+                  "sha256": "ghi",
+                  "id": "MEDIA_AUD1",
+                  "voice": true
+                }
+              },
+              {
+                "from": "971501111111",
+                "id": "wamid.AUD2",
+                "timestamp": "1764400013",
+                "type": "audio",
+                "audio": {
+                  "mime_type": "audio/mpeg",
+                  "sha256": "jkl",
+                  "id": "MEDIA_AUD2"
+                }
+              },
+              {
+                "from": "971501111111",
+                "id": "wamid.VID1",
+                "timestamp": "1764400014",
+                "type": "video",
+                "video": {
+                  "mime_type": "video/mp4",
+                  "sha256": "mno",
+                  "id": "MEDIA_VID1"
+                }
+              },
+              {
+                "from": "971501111111",
+                "id": "wamid.STK1",
+                "timestamp": "1764400015",
+                "type": "sticker",
+                "sticker": {
+                  "mime_type": "image/webp",
+                  "sha256": "pqr",
+                  "id": "MEDIA_STK1",
+                  "animated": false
+                }
+              },
+              {
+                "from": "971501111111",
+                "id": "wamid.REACT1",
+                "timestamp": "1764400016",
+                "type": "reaction",
+                "reaction": {
+                  "message_id": "wamid.OUT0",
+                  "emoji": "👍"
+                }
+              },
+              {
+                "from": "971501111111",
+                "id": "wamid.REACT2",
+                "timestamp": "1764400017",
+                "type": "reaction",
+                "reaction": {
+                  "message_id": "wamid.OUT0"
+                }
+              },
+              {
+                "from": "971501111111",
+                "id": "wamid.LOC1",
+                "timestamp": "1764400018",
+                "type": "location",
+                "location": {
+                  "latitude": 25.08,
+                  "longitude": 55.14
+                }
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

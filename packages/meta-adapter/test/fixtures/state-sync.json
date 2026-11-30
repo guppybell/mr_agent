@@ -1,0 +1,45 @@
+{
+  "object": "whatsapp_business_account",
+  "entry": [
+    {
+      "id": "WABA1",
+      "changes": [
+        {
+          "field": "smb_app_state_sync",
+          "value": {
+            "messaging_product": "whatsapp",
+            "metadata": {
+              "display_phone_number": "+971 50 000 0000",
+              "phone_number_id": "PNID1"
+            },
+            "state_sync": [
+              {
+                "type": "contact",
+                "contact": {
+                  "full_name": "Sara Khan",
+                  "first_name": "Sara",
+                  "phone_number": "971501111111",
+                  "user_id": "AE.BSUID111"
+                },
+                "action": "add",
+                "metadata": {
+                  "timestamp": "1764400500"
+                }
+              },
+              {
+                "type": "contact",
+                "contact": {
+                  "user_id": "AE.BSUID222"
+                },
+                "action": "remove",
+                "metadata": {
+                  "timestamp": "1764400501"
+                }
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}
