@@ -48,17 +48,45 @@ describe('auth rate limits', () => {
     for (let i = 0; i < 5; i++) {
       const r = await post('/v1/auth/passkeys/options', {}, x.h);
       expect(r.statusCode).toBe(200);
+      expect(r.json().rp.id).toBe('localhost'); // the handler ran: not a rate-limit answer in disguise
     }
     const bad = await post('/v1/auth/passkeys', { response: {} }, x.h);
-    expect(bad.statusCode).toBe(400); // reached the handler (not limited, not 429)
+    expect(bad.statusCode).toBe(400); // the passkey handler answered (not limited, not 401/429)
+    expect(bad.json().error.code).toBe('invalid_request');
+    expect(bad.headers['retry-after']).toBeUndefined();
 
     expect((await post('/v1/auth/passkeys/options', {})).statusCode).toBe(401);
     expect((await post('/v1/auth/passkeys/options', {}, { authorization: 'Bearer garbage' })).statusCode).toBe(401);
-    expect((await post('/v1/auth/passkeys', { response: {} })).statusCode).toBe(401);
+    const noTok = await post('/v1/auth/passkeys', { response: {} });
+    expect(noTok.statusCode).toBe(401);
+    expect(noTok.json().error.code).toBe('unauthorized');
 
     // Signed-in calls did not touch the per-IP counter: the public routes stay blocked as before.
     const blocked = await post('/v1/auth/login', { email: x.email });
     expect(blocked.statusCode).toBe(429);
+    expect(blocked.json().error.code).toBe('rate_limited');
     expect(Number(blocked.headers['retry-after'])).toBeGreaterThan(0);
+    expect((await post('/v1/auth/verify', { email: x.email, code: totpAt(x.totpSecret, new Date()) })).statusCode).toBe(429);
+  });
+
+  it('the per-IP limit is per address and applies to refresh too', async () => {
+    const x = await h.tenant();
+    // Another IP is unaffected by the exhausted counter above.
+    const other = await app.inject({ method: 'POST', url: '/v1/auth/login', payload: { email: x.email }, remoteAddress: '198.51.100.9' });
+    expect(other.statusCode).toBe(200);
+    // A fresh app: a single refresh past a limit of 1 is 429 with retry-after.
+    const small = await createHarness({ loginPerMinutePerIp: 1 });
+    try {
+      const a = await small.app.inject({ method: 'POST', url: '/v1/auth/refresh', payload: { refreshToken: 'x'.repeat(43) }, remoteAddress: IP });
+      expect(a.statusCode).toBe(401); // allowed through the limit, refused by the handler
+      const b = await small.app.inject({ method: 'POST', url: '/v1/auth/refresh', payload: { refreshToken: 'x'.repeat(43) }, remoteAddress: IP });
+      expect(b.statusCode).toBe(429);
+      expect(b.json().error.code).toBe('rate_limited');
+      expect(Number(b.headers['retry-after'])).toBeGreaterThan(0);
+      // ...while a signed-in passkey call from the same exhausted IP still reaches its handler.
+      const t = await small.tenant();
+      const ok = await small.app.inject({ method: 'POST', url: '/v1/auth/passkeys/options', remoteAddress: IP, headers: t.h });
+      expect(ok.statusCode).toBe(200);
+    } finally { await small.close(); }
   });
 });
