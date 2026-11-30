@@ -18,7 +18,7 @@ import { PORTS } from '@mr-agent/shared';
 import type { ChannelAdapter } from '@mr-agent/shared';
 import { withTenant } from '@mr-agent/db';
 import {
-  BaileysEngine, DataKeys, GroupMetadataCache, RedisCacheStore, keyWrapperFromEnv, usePgAuthState,
+  BaileysEngine, DataKeys, FakeEngine, GroupMetadataCache, RedisCacheStore, keyWrapperFromEnv, usePgAuthState,
 } from '@mr-agent/wa-engine';
 import type { PgAuthState } from '@mr-agent/wa-engine';
 import { SessionHost, SessionQueries } from './session-host';
@@ -45,6 +45,8 @@ export interface HostEnv {
   controlPort: number;
   /** Passed through untouched: keyWrapperFromEnv owns the KMS_MODE / LOCAL_MASTER_KEY / KMS_KEY_ID checks. */
   kms: NodeJS.ProcessEnv;
+  /** 'fake' (dev, WA_ENGINE=fake) runs the host on FakeEngine with no phone; anything else is real Baileys. */
+  engine: 'fake' | 'baileys';
 }
 
 /** Reads and validates the host's env; errors name the variable only, never a value. */
@@ -58,7 +60,9 @@ export function parseEnv(env: NodeJS.ProcessEnv = process.env): HostEnv {
   if (!env.INTERNAL_TOKEN) throw new Error('INTERNAL_TOKEN is required for the control API');
   const controlPort = Number(env.CONTROL_PORT ?? PORTS.sessionHostBase);
   if (!Number.isInteger(controlPort) || controlPort < 0 || controlPort > 65535) throw new Error('CONTROL_PORT must be a port number');
-  return { databaseUrl, redisUrl: env.REDIS_URL ?? DEFAULT_REDIS, token: env.INTERNAL_TOKEN, accountId, sessionId, controlPort, kms: env };
+  // Only the exact value 'fake' selects the fake engine: a typo must never silently fake a real session.
+  const engine: HostEnv['engine'] = (env.WA_ENGINE ?? '').trim().toLowerCase() === 'fake' ? 'fake' : 'baileys';
+  return { databaseUrl, redisUrl: env.REDIS_URL ?? DEFAULT_REDIS, token: env.INTERNAL_TOKEN, accountId, sessionId, controlPort, kms: env, engine };
 }
 
 export interface EgressRow { proxy_type: string; host: string; port: number; secret_ref: string | null }
@@ -123,6 +127,24 @@ export function rawMessageReader(source: RawSource): GetMessage {
   return read;
 }
 
+/**
+ * The real engine (plan 4.3). Its getMessage reads the stored raw copies; Inbound (inside SessionHost)
+ * owns them, so the reader follows the host's inbound once start() has built it.
+ */
+function buildBaileys(env: HostEnv, o: { redis: RedisClient; egress: EgressDecision; auth: PgAuthState; getInbound: () => RawSource | null }): BaileysEngine {
+  const { redis, egress, auth } = o;
+  return new BaileysEngine({
+    auth,
+    getMessage: key => rawMessageReader(o.getInbound() ?? { getMessage: async () => undefined })(key),
+    groupCache: new GroupMetadataCache(redis, env.sessionId),
+    // The cache store hands back undefined for a miss, which is exactly what Baileys reads as "not cached".
+    retryCache: byType<BaileysEngineOptions['retryCache']>(new RedisCacheStore(redis, `wa:msgs:${env.sessionId}`, 86_400)),
+    devicesCache: byType<BaileysEngineOptions['devicesCache']>(new RedisCacheStore(redis, `wa:dev:${env.sessionId}`, 86_400)),
+    firstLink: !auth.existing,   // only the first link asks the phone for full history (plan 4.5)
+    proxyUrl: egress.proxyUrl,
+  });
+}
+
 export interface BuildHostInput {
   env: HostEnv;
   pool: Pool;
@@ -158,7 +180,7 @@ export function controlHost(h: SessionHost): ControlHost {
 }
 
 /** Where start() hands its clients: `wired` holds the host's SessionHostOptions once it is built. */
-export interface Started { wired: SessionHostOptions | null }
+export interface Started { wired: SessionHostOptions | null; engine?: FakeEngine }
 
 /** start()'s inputs; everything left out is opened from env, as in the process (main()). */
 export interface StartDeps {
@@ -175,12 +197,15 @@ export interface StartDeps {
   buildOnly?: true;
 }
 
+/** What fake mode's start() leaves behind: the FakeEngine (dev routes) and the test-friendly startHost. */
+export interface FakeStarted { wired: SessionHostOptions | null; engine: FakeEngine }
+
 /**
  * start() for a test: the same wiring, but with the caller's pool and store, and it stops once the
  * host exists. Only main() runs the full process.
  */
-export function startHost(env: HostEnv, deps: Omit<StartDeps, 'buildOnly'>): Promise<Started> {
-  const out = { wired: null } as Started;
+export function startHost(env: HostEnv, deps: Omit<StartDeps, 'buildOnly'>): Promise<Started & FakeStarted> {
+  const out = { wired: null } as Started & FakeStarted;
   return start(env, { ...deps, buildOnly: true }, out).then(() => out);
 }
 
@@ -218,27 +243,27 @@ async function start(env: HostEnv, deps: StartDeps, out: Started): Promise<void>
   // Fail closed: a session with a proxy record never falls back to the machine's own address.
   if (egress.blocked) throw new Error(`session egress credentials missing (secret ${egress.secretRef}); refusing to connect directly`);
   const auth = await usePgAuthState({ pool, accountId: env.accountId, sessionId: env.sessionId, keys });
+  // WA_ENGINE=fake (dev): no phone, no socket. The engine comes out already open, so the host sees the
+  // session as connected; the dev routes in the control API drive it (POST /dev/inject, GET /dev/sent).
+  let fake: FakeEngine | null = null;
+  const engine: ChannelAdapter = env.engine === 'fake' ? (fake = new FakeEngine()) : buildBaileys(env, { redis, egress, auth, getInbound: () => inbound });
+
   // The engine takes getMessage at construction; Inbound (inside SessionHost) owns the stored raw copy,
   // so the reader is handed over once the host exists.
   let inbound: SessionHost['inbound'] | null = null;
-  const engine = new BaileysEngine({
-    auth,
-    getMessage: key => rawMessageReader(inbound ?? { getMessage: async () => undefined })(key),
-    groupCache: new GroupMetadataCache(redis, env.sessionId),
-    // The cache store hands back undefined for a miss, which is exactly what Baileys reads as "not cached".
-    retryCache: byType<BaileysEngineOptions['retryCache']>(new RedisCacheStore(redis, `wa:msgs:${env.sessionId}`, 86_400)),
-    devicesCache: byType<BaileysEngineOptions['devicesCache']>(new RedisCacheStore(redis, `wa:dev:${env.sessionId}`, 86_400)),
-    firstLink: !auth.existing,   // only the first link asks the phone for full history (plan 4.5)
-    proxyUrl: egress.proxyUrl,
-  });
 
   // The host's own timers only run after start(); the caller's timers here may sleep in tests.
   const o = hostOptions(env, { pool, redis, pipeline, engine, quarantines3: s3, keys, auth });
   out.wired = o;
+  if (fake) out.engine = fake;
   const host = new SessionHost(o);
   inbound = host.inbound;
   if (deps.buildOnly) return;
-  const api: ControlApi = createControlApi({ host: controlHost(host), token: env.token, port: env.controlPort });
+  const api: ControlApi = createControlApi({
+    host: controlHost(host), token: env.token, port: env.controlPort,
+    // Only fake mode gets the dev routes; every other mode answers 404 for /dev/*.
+    ...(fake ? { dev: fake } : {}),
+  });
   const port = await api.listen();
   log('control API listening', { port, proxy: egress.proxyUrl !== null });
   const timers: ReturnType<typeof setInterval>[] = [];

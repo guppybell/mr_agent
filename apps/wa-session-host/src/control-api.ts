@@ -16,6 +16,8 @@ import type { ServerResponse } from 'node:http';
 import { timingSafeEqual } from 'node:crypto';
 import { PORTS } from '@mr-agent/shared';
 import type { ReleaseResult, PickerChat } from './quarantine-store';
+import { devRoute } from './dev-routes';
+import type { DevEngine, DevRouteResult } from './dev-routes';
 
 /** Identical to control-api.test.ts: a shorter token refuses to start. */
 export const MIN_TOKEN_LEN = 16;
@@ -46,6 +48,11 @@ export interface ControlApiOptions {
   token: string;
   /** Default PORTS.sessionHostBase (4300); pass 0 in tests for a free port. */
   port?: number;
+  /**
+   * Dev mode ONLY (WA_ENGINE=fake): the FakeEngine behind POST /dev/inject and GET /dev/sent. When it is
+   * absent those routes do not exist (the API answers 404 like any unknown path).
+   */
+  dev?: DevEngine;
 }
 
 export interface ControlApi {
@@ -154,6 +161,20 @@ export function createControlApi(opts: ControlApiOptions): ControlApi {
       if (method !== 'POST') return notAllowed(res);
       await opts.host.stop();
       return send(res, 200, { ok: true, stopped: true });
+    }
+
+    // Dev routes exist only in fake mode; without opts.dev the path falls through to the 404 below.
+    if (opts.dev && (path === '/dev/inject' || path === '/dev/sent')) {
+      let body: Record<string, unknown> | undefined;
+      if (path === '/dev/inject' && method === 'POST') {
+        body = await readJson(req, res);
+        if (body === undefined) return;
+      }
+      const result = devRoute(method, path, opts.dev, body);
+      if (!result) return send(res, 404, { ok: false, error: 'not_found' });
+      let reply: { status: number; body: unknown };
+      try { reply = result(); } catch { reply = { status: 500, body: { ok: false, error: 'internal' } }; }
+      return send(res, reply.status, reply.body);
     }
 
     return send(res, 404, { ok: false, error: 'not_found' });
