@@ -63,6 +63,15 @@ export class Api {
 
   newKey(): string { return this.opts.newKey ? this.opts.newKey() : crypto.randomUUID(); }
 
+  /**
+   * A second client with the same options (base URL, token store, fetch) but overrides on top.
+   * Screens use it so a test can inject its own fetch while the client keeps working with the shared
+   * token store. No new route names: the HTTP behaviour is identical to this client.
+   */
+  with(overrides: Partial<ApiOptions> = {}): Api {
+    return new Api({ ...this.opts, ...overrides });
+  }
+
   /** Low-level call. Retries once after a 401 if a refresh token works. */
   async call<T>(name: RouteName, o: { params?: Record<string, string>; query?: Record<string, string | null | undefined>; body?: unknown } = {}): Promise<T> {
     const { method, path } = apiPath(name, o.params, o.query);
