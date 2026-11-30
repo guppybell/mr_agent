@@ -22,6 +22,8 @@ export interface MainDeps {
   model?: ModelClient;
   /** Test seam: what `import('@mr-agent/db')` would return. */
   dbModule?: Record<string, unknown>;
+  /** Test seam: replaces the dynamic `import('@mr-agent/db')` (used when `dbModule` is not given). */
+  importer?: () => Promise<unknown>;
 }
 
 /** Fixed error codes so startup failures can be logged without any error text. */
@@ -102,13 +104,13 @@ export async function startBrain(deps: MainDeps): Promise<BrainApp> {
   const fake = env.BRAIN_FAKE === '1';
   if (fake) log.info('brain.fake_mode');
 
-  // 2. Database: app_user for everything the pipeline does (RLS applies).
-  const url = env.APP_DATABASE_URL || env.DATABASE_URL;
+  // 2. Database: app_user for everything the pipeline does (RLS applies). CONTRACTS rule 6: never fall back
+  //    to DATABASE_URL, which is the owner role: RLS would be bypassed.
+  const url = env.APP_DATABASE_URL;
   if (!url) throw new StartupError('missing_database_url');
 
   // 3. enqueueSend from S2, loaded dynamically: the pipeline package may not be built yet.
-  if (!deps.dbModule && !fake) await loadDbModule();
-  const dbModule = deps.dbModule ?? {};
+  const dbModule = deps.dbModule ?? (fake ? {} : await loadDbModule(deps.importer));
   const enqueueSend = fake ? null : resolveEnqueueSend(dbModule);
 
   // 4. The brain pipeline and the model client (real settings from the environment; never called in tests).
