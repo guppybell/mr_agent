@@ -18,7 +18,6 @@ Job j-mx3id0rf wrote debug scripts outside its worktree, into D:/cline-worker. d
 are still there (they use the local test database login); delete them. Not checked: what else those commands touched.
 ## Faked in tests
 Brain, queues, blob store, session host/supervisor, push sender, drafts table (copy of S3's 300_brain.sql).
-
 ## Open issues
 - History/list/activity cursors cut times to milliseconds: rows within the same millisecond could be skipped (from reading).
 - Outbox rows stuck 'sending' after a host crash never recover. Sockets stay open after revocation until token expiry.
