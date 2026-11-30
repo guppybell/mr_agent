@@ -1,47 +1,34 @@
-# S2 Pipeline + API: notes (PARTIAL, stopped at the usage limit on 2026-11-29)
+# S2 Pipeline + API: notes (2026-11-30). NOT COMPLETE
 
-Branch: `claude/unruffled-nash-25cba0`.
+Test result: 173/173 pass (10 files), tsc clean for packages/db, apps/api, apps/workers.
+`node scripts/check.mjs --tsc=packages/db,apps/api,apps/workers packages/db/test apps/api/test apps/workers/test`
 
-## Built
-- `packages/db/migrations/200_pipeline_api.sql`: user_devices, user_mfa, refresh_tokens, push_devices, labels,
-  chat_labels, message_receipts, send_details (sent_by, quoted_id, draft_id), all with forced RLS. Three
-  SECURITY DEFINER sign-in lookups returning ids only: auth_find_user, auth_find_refresh, auth_find_passkey.
-- `packages/db/test/pipeline.test.ts`: the full contract (header comment) for inbox.ts, outbox.ts, ui-events.ts.
-  A Cline worker (`cw do`, job started from this session) was building those three files; check `git log` and
-  `cw list` for whether it merged. If not merged, rerun the same `cw do` (task = implement the header of that test).
-- `apps/api` (written by the lead, security): auth/crypto.ts (AES-256-GCM, HKDF, ids as AAD), auth/totp.ts
-  (RFC 6238, single-use steps), auth/tokens.ts (HS256 access JWT 15 min; hashed rotating refresh tokens with
-  family revoke on reuse), auth/service.ts (code + passkey sign-in, lockout after 5 wrong codes, passkey
-  registration, createAccountWithUser), auth/plugin.ts (requireAuth, per-account 429 + retry-after), kv.ts
-  (Memory/Redis), routes/auth.ts, app.ts (signed-in scope, `tenant()` helper), deps.ts (fakeable outside world),
-  drafts.ts (SqlDraftStore on S3's drafts columns), test/harness.ts, test/auth.test.ts.
+## Done
+Migration 200; db inbox/outbox/ui-events (+2 fixes); API sign-in and tokens, session routes, events/push/upload routes,
+Socket.IO live updates, startup wiring (see apps/api/README.md); worker side jobs (draft, push, replay: apps/workers/README.md).
 
-## Test results
-- `packages/db/test/rls.test.ts`: 8/8 pass with migration 200.
-- `apps/api/test/auth.test.ts`: 15/16 pass. The one failure is expected: `GET /v1/me` is not built yet (404 instead of 401).
-- `tsc -p apps/api`: clean.
+## NOT done (each failed its first try and one retry)
+1. Chat routes (`routes/chats.ts` is a placeholder): chats, messages, send, drafts, autopilot log, delete-for-everyone.
+   Untested code is in branch cw/j-mx2xfn3o (chats.ts, send-check.ts).
+2. Workers claim loop (`apps/workers/src/pipeline.ts`, incl. human-wins and back-pressure). Branch cw/j-mx2zn7tt fails 10 tests.
+3. End-to-end and two-tenant leak tests (need 1 and 2). The brief's "done when" is not met.
+Likely cause of the stalls (inferred): the check takes 25 s+ and worker shell commands cut off at about 30 s.
+Retry with vitest and tsc run separately, in smaller jobs.
 
-## Left to do
-1. Route files `apps/api/src/routes/{sessions,chats,misc}.ts` are placeholders. Planned behaviour (write tests, then workers):
-   sessions list/get/start-link (internal.startLink)/privacy picker (upsert chats by jid, delete messages of private
-   chats, privacy_done)/kill switch; chats list (cursor, exclude private), PATCH, messages page, send (send guard
-   pre-check via core checkSendGuard; only quiet_hours -> queue with notBefore; other reasons -> 422 send_blocked;
-   30 sends/min limit), drafts list/send/discard, autopilot activity, delete-for-everyone (48 h window, internal client);
-   misc: me, events (listUiEvents), push subscribe, multipart uploads to S3 + `library-parse` / `export-import` jobs.
-2. `apps/api/src/socket.ts`: Socket.IO + Redis Streams adapter, JWT middleware, room `account:<id>`, `catchup`,
-   LISTEN on channel `ui` (payload `accountId:sessionId:seq`), emit with `io.local` to avoid duplicates across nodes,
-   >20 events in 10 s disconnects.
-3. `apps/workers`: package.json and deps installed only. Claim loop (LISTEN `inbox` + 1-2 s poll, accounts_with_due_work,
-   back-pressure 500 rows / 10 s), human-wins (fromMe live -> cancelPendingForChat + autopilot pause 2 h), draft jobs
-   to the brain over HTTP, notify via web-push, dead-letter replay CLI.
-4. End-to-end test and two-tenant API leak test.
-5. `apps/api/src/main.ts` real wiring (ioredis, S3 client, BullMQ producer, internal HTTP client).
+## Faked in tests
+Brain (fake HTTP), queues, blob store, session host/supervisor, push sender, drafts table (copy of S3's 300_brain.sql).
 
-## Contract requests (for the master)
-- Add `export * from './inbox'; export * from './outbox'; export * from './ui-events';` to `packages/db/src/index.ts`.
-- New NOTIFY channel `ui` (payload `accountId:sessionId:seq`, ids only) so API instances learn of events written by other services.
-- New routes: `POST /v1/auth/passkeys/options`, `POST /v1/auth/passkeys` (signed-in passkey registration).
-- `config.ts` says S3 port 8333 but docker-compose maps 9000.
-- Who creates the `library_docs` / `exports` rows for uploads (S4)? The API currently only generates the id and stores the file at `<accountId>/<id>`.
-- Session host / supervisor internal endpoints for delete-for-everyone and start-link are not in a contract yet.
-- `send_details` table exists because 001's outbox has no column for `by` / `quotedId`.
+## Open issues
+- An outbox row stuck in 'sending' after a host crash is never recovered.
+- An open socket stays connected after a sign-in is revoked, until its token expires.
+- Merged with a known weak spot: tests do not catch changes to the login body schema flag or the 15-minute email-limit window.
+- Passkey sign-in is not tested with a real assertion. Real Redis/S3 wiring has only fake-based tests.
+- Worker consumers for media, import, library parse and promise reminders are not built (other owners).
+
+## Contract requests
+- packages/db/src/index.ts: export inbox, outbox, ui-events.
+- NOTIFY channel `ui` (payload accountId:sessionId:seq).
+- Routes POST /v1/auth/passkeys/options and /v1/auth/passkeys.
+- config.ts says S3 port 8333; docker-compose maps 9000.
+- Internal endpoints: session host delete-for-everyone, supervisor link (shapes in apps/api/src/adapters.ts).
+- Decide who creates library_docs/exports rows (API stores the file as <accountId>/<id> and queues the job).
