@@ -1,0 +1,20 @@
+{
+  "name": "@mr-agent/importer",
+  "private": true,
+  "type": "module",
+  "description": "WhatsApp 'Export chat' import: read .txt/.zip, identify the chat, mask personal data, dedupe against synced history, stage export rows, extract style samples for the brain.",
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc -p ."
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@aws-sdk/client-s3": "^3.1176.0",
+    "@mr-agent/core": "workspace:*",
+    "@mr-agent/db": "workspace:*",
+    "@mr-agent/shared": "workspace:*",
+    "fflate": "^0.8.3"
+  }
+}

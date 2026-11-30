@@ -1,0 +1,4 @@
+# Real engine dependencies (Docker image only). The HTTP layer and the tests use the standard
+# library alone, so `python -m unittest discover -s tests -t . -v` works with nothing installed.
+# Pin the minor line: Docling output shapes (doc.tables, export_to_markdown) are what we read.
+docling>=2.20,<3
