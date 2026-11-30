@@ -10,23 +10,26 @@ export type FactSource = (db: PoolClient, query: string, limit: number) => Promi
 /** Group facts seam (S1 owns the groups table). */
 export type GroupInfoSource = (db: PoolClient, chatId: string) => Promise<{ memberCount: number; largeGroupConfirmed: boolean } | null>;
 
-// The listing_facts table is owned by S4; the brain tolerates it being absent (to_regclass, not an error).
+// The listing_facts table is owned by S4 (migration 400); the brain tolerates it being absent
+// (to_regclass, not an error). Real columns: id, kind ('chunk' | 'fact'), text (the searchable passage),
+// as_of (date), valid_until (date, null = no stated expiry), privacy_level ('normal' | 'internal').
 export const listingFactsSource: FactSource = async (db, _query, limit) => {
   const exists = await db.query<{ t: string | null }>("SELECT to_regclass('public.listing_facts')::text AS t");
   if (!exists.rows[0]?.t) return [];
-  // Newest first by as_of (nulls last), so a listing's current price beats an older one.
+  // Newest first by as_of, so a listing's current price beats an older one.
   const r = await db.query(
-    `SELECT id::text AS id, chunk, as_of, valid_until, privacy_level
+    `SELECT id::text AS id, text, as_of, valid_until, privacy_level
        FROM listing_facts
-      ORDER BY as_of DESC NULLS LAST
+      ORDER BY as_of DESC
       LIMIT $1`,
     [limit]);
   return r.rows.map(row => ({
     id: row.id,
-    text: row.chunk,
+    text: row.text,
     asOf: row.as_of ? new Date(row.as_of) : null,
     validUntil: row.valid_until ? new Date(row.valid_until) : null,
-    privacy: row.privacy_level === 'private' ? 'private' as const : 'public' as const,
+    // S4's private tier is privacy_level 'internal' (migration 400); FactRow keeps its 'public' | 'private'.
+    privacy: row.privacy_level === 'internal' ? 'private' as const : 'public' as const,
   }));
 };
 

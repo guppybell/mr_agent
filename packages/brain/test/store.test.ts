@@ -3,8 +3,9 @@
 //
 // listingFactsSource(db, query, limit): FactRow[]
 //   [] when table public.listing_facts does not exist (S4 owns it; check with to_regclass). Otherwise
-//   SELECT id::text, chunk, as_of, valid_until, privacy_level FROM listing_facts, newest as_of first (nulls last),
-//   at most `limit` rows; privacy 'private' when privacy_level = 'private', else 'public'. `query` is unused for now.
+//   SELECT id::text, text, as_of, valid_until, privacy_level FROM listing_facts (S4 migration 400: `text` is the
+//   passage; as_of is a date), newest as_of first, at most `limit` rows; privacy 'private' when privacy_level is
+//   S4's private tier 'internal', else 'public'. `query` is unused for now.
 // groupsTableSource(db, chatId): { memberCount, largeGroupConfirmed } | null
 //   null unless table public.groups exists with columns jid and size (check information_schema.columns); then the
 //   row whose jid equals the chat's jid: memberCount = size, largeGroupConfirmed = autopilot_large_confirmed column
@@ -80,15 +81,56 @@ beforeAll(async () => {
   await addMsg(A, dm, 'c3', { text: 'later message', at: t(5) });
   await addMsg(A, grp, 'g1', { sender: 'x@lid', text: 'first', at: t(-30) });
   await addMsg(A, grp, 'g2', { sender: 'x@lid', text: '@971500000000 price?', at: t(-2) });
-  // a fixture listing_facts table (S4 owns the real one): created as the owner, with forced RLS like every table
-  await db.owner.query(`CREATE TABLE listing_facts (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), account_id uuid NOT NULL REFERENCES accounts(id),
-    chunk text NOT NULL, as_of timestamptz, valid_until timestamptz, privacy_level text NOT NULL DEFAULT 'public');
-    ALTER TABLE listing_facts ENABLE ROW LEVEL SECURITY; ALTER TABLE listing_facts FORCE ROW LEVEL SECURITY;
-    CREATE POLICY tenant ON listing_facts USING (account_id = app_account_id()) WITH CHECK (account_id = app_account_id());
-    GRANT SELECT, INSERT ON listing_facts TO app_user;`);
-  await withTenant(db.app, A.accountId, c => c.query(`INSERT INTO listing_facts (account_id, chunk, as_of, privacy_level) VALUES
-    ($1, 'Marina 2BR AED 1,200,000', '2026-11-20', 'public'), ($1, 'Owner abroad', NULL, 'private'), ($1, 'Old fact', '2026-01-01', 'public')`, [A.accountId]));
-  await withTenant(db.app, B.accountId, c => c.query(`INSERT INTO listing_facts (account_id, chunk) VALUES ($1, 'B secret')`, [B.accountId]));
+  // a fixture listing_facts table with S4's real columns (migration 400) and forced RLS like every table;
+  // IF NOT EXISTS so it also works when the real migration has already run
+  await db.owner.query(`CREATE EXTENSION IF NOT EXISTS vector;
+    CREATE TABLE IF NOT EXISTS library_docs (
+      id             uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      account_id     uuid NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+      title          text NOT NULL,
+      file_name      text,
+      mime           text,
+      file_sha256    text,
+      s3_key         text,
+      status         text NOT NULL DEFAULT 'uploaded' CHECK (status IN ('uploaded', 'parsed', 'indexed', 'failed')),
+      privacy_level  text NOT NULL DEFAULT 'normal' CHECK (privacy_level IN ('normal', 'internal')),
+      as_of          date NOT NULL DEFAULT current_date,
+      valid_until    date,
+      pages          int,
+      error          text,
+      created_at     timestamptz NOT NULL DEFAULT now(),
+      indexed_at     timestamptz);
+    CREATE TABLE IF NOT EXISTS listing_facts (
+    id             uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    account_id     uuid NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    doc_id         uuid REFERENCES library_docs(id) ON DELETE CASCADE,
+    kind           text NOT NULL CHECK (kind IN ('chunk', 'fact')),
+    chunk_index    int,
+    listing        text,
+    field          text CHECK (field IN ('price', 'rent', 'size', 'bedrooms', 'location', 'availability', 'service_charge', 'handover', 'payment_plan')),
+    value_text     text,
+    value_num      numeric,
+    unit           text,
+    text           text NOT NULL,
+    privacy_level  text NOT NULL DEFAULT 'normal' CHECK (privacy_level IN ('normal', 'internal')),
+    as_of          date NOT NULL,
+    valid_until    date,
+    embedding      vector(1024),
+    tsv            tsvector GENERATED ALWAYS AS (to_tsvector('simple', coalesce(listing, '') || ' ' || text)) STORED,
+    created_at     timestamptz NOT NULL DEFAULT now(),
+    CHECK ((kind = 'fact') = (field IS NOT NULL)));
+    CREATE INDEX IF NOT EXISTS listing_facts_doc ON listing_facts (doc_id);
+    ALTER TABLE listing_facts ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE listing_facts FORCE ROW LEVEL SECURITY;
+    DO $$ BEGIN
+      IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE schemaname = 'public' AND tablename = 'listing_facts' AND policyname = 'tenant') THEN
+        CREATE POLICY tenant ON listing_facts USING (account_id = app_account_id()) WITH CHECK (account_id = app_account_id());
+      END IF;
+    END $$;
+    GRANT SELECT, INSERT, UPDATE, DELETE ON listing_facts TO app_user;`);
+  await withTenant(db.app, A.accountId, c => c.query(`INSERT INTO listing_facts (account_id, kind, text, as_of, privacy_level) VALUES
+    ($1, 'chunk', 'Marina 2BR AED 1,200,000', '2026-11-20', 'normal'), ($1, 'chunk', 'Owner abroad', '2025-06-01', 'internal'), ($1, 'chunk', 'Old fact', '2026-01-01', 'normal')`, [A.accountId]));
+  await withTenant(db.app, B.accountId, c => c.query(`INSERT INTO listing_facts (account_id, kind, text, as_of) VALUES ($1, 'chunk', 'B secret', '2026-11-01')`, [B.accountId]));
 }, 60_000);
 afterAll(async () => { await db?.drop(); });
 
