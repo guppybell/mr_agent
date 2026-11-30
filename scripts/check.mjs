@@ -46,7 +46,7 @@ const projects = tscArg !== undefined
   ? tscArg.slice(6).split(',').filter(Boolean)
   : ['packages/core', 'packages/db', 'packages/shared'];
 
-const run = (a) => spawnSync(process.execPath, a, { cwd: root, stdio: 'inherit' }).status ?? 1;
+const run = (a) => spawnSync(process.execPath, a, { cwd: root, stdio: 'inherit', windowsHide: true }).status ?? 1;
 let code = tests.length ? run([join(nm, 'vitest/vitest.mjs'), 'run', ...tests]) : 0;
 for (const p of projects.filter(p => existsSync(join(root, p, 'tsconfig.json')))) {
   if (code === 0) code = run([join(nm, 'typescript/bin/tsc'), '-p', p]);
