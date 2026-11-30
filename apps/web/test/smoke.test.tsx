@@ -4,6 +4,8 @@
 // apps/web/vitest.config.ts, which overrides the tsconfig jsx: "preserve" that Next needs.
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ReactNode } from 'react';
+import { readdirSync, readFileSync } from 'node:fs';
+import { join, relative, resolve } from 'node:path';
 import { cleanup, render, screen } from '@testing-library/react';
 import { getApi } from '../src/lib/client';
 import Nav from '../src/components/Nav';
@@ -77,5 +79,53 @@ describe('Nav', () => {
     const { container } = render(<Nav signedIn={true} />);
     expect(container.querySelector('nav')).toBeNull();
     expect(screen.queryByText('Inbox')).toBeNull();
+  });
+});
+
+// 'use client' sweep: Next.js refuses to compile a component that calls hooks (or a hook from
+// next/navigation) without the directive. layout.tsx is a server component and must NOT have it.
+const HOOK_RE = /\b(?:useState|useEffect|useRef|usePathname|useRouter)\s*[<(]/;
+const SRC = resolve(__dirname, '../src');
+
+function tsxFiles(dir: string): string[] {
+  return readdirSync(dir, { withFileTypes: true }).flatMap(e => {
+    const full = join(dir, e.name);
+    if (e.isDirectory()) return e.name === 'node_modules' ? [] : tsxFiles(full);
+    return e.name.endsWith('.tsx') ? [full] : [];
+  });
+}
+
+const toPosix = (p: string) => p.replace(/\\/g, '/');
+const firstCodeLine = (text: string): string =>
+  (text.split(/\r?\n/).find(l => l.trim() !== '' && !l.trim().startsWith('//')) ?? '').trim();
+const isClient = (text: string): boolean => /^['"]use client['"];?$/.test(firstCodeLine(text));
+
+describe("'use client' directive", () => {
+  const files = tsxFiles(SRC);
+
+  it('finds the app sources', () => {
+    const rel = files.map(f => toPosix(relative(SRC, f)));
+    expect(rel).toContain('components/Nav.tsx');
+    expect(rel.length).toBeGreaterThanOrEqual(10);
+  });
+
+  it('is present on every file that uses hooks', () => {
+    const missing = files
+      .filter(f => HOOK_RE.test(readFileSync(f, 'utf8')) && !isClient(readFileSync(f, 'utf8')))
+      .map(f => toPosix(relative(SRC, f)));
+    expect(missing).toEqual([]);
+  });
+
+  it('layout.tsx stays a server component (no directive)', () => {
+    const layout = files.find(f => toPosix(relative(SRC, f)) === 'app/layout.tsx');
+    expect(layout).toBeDefined();
+    expect(isClient(readFileSync(layout as string, 'utf8'))).toBe(false);
+  });
+
+  it('the client directive parser only accepts the first statement', () => {
+    expect(isClient("'use client';\nimport x from 'y';")).toBe(true);
+    expect(isClient('// note\n\n"use client";\nimport x from "y";')).toBe(true);
+    expect(isClient("import { useState } from 'react';")).toBe(false);
+    expect(isClient("// 'use client' later\nimport x from 'y';")).toBe(false);
   });
 });

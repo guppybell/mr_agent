@@ -1,3 +1,6 @@
+'use client';
+// Uses React hooks (useState/useEffect) and next/navigation's usePathname, so it must be a client
+// component (layout.tsx stays a server component and renders this).
 import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';

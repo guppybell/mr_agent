@@ -1,3 +1,4 @@
+'use client';
 import { useState } from 'react';
 // Admin (BUILD-PLAN §7): Mr. Agent staff only, placeholder screen. Message text is hidden by default;
 // seeing any needs a logged break-glass step. The step is not built yet, so its button is disabled.
