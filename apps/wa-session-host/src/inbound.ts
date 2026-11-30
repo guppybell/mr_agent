@@ -78,6 +78,11 @@ export interface InboundEngine {
   downloadMedia(raw: unknown): Promise<Buffer>;
   deleteForEveryone(chatJid: string, waMessageId: string): Promise<void>;
   fetchGroups(): Promise<GroupInfo[]>;
+  /**
+   * Resolves when no engine event is queued in the wrapper's chain (gatedEngine: a message waiting on the
+   * privacy read). Optional: a plain engine has no such chain and nothing to wait for (8.2 never miss).
+   */
+  idle?(): Promise<void>;
 }
 
 export interface InboundOptions {
@@ -336,9 +341,19 @@ export class Inbound {
     return await this.#storeWithRetry(m, src);
   }
 
-  /** Waits for every queued message store (tests and graceful stop). */
+  /**
+   * Waits for every queued message store (tests and graceful stop). Repeat until both are empty: a message
+   * still in the gate chain is not in #pending yet, and one entering it after idle() resolves is stored on
+   * the next pass (8.2 never miss).
+   */
   async drainMessages(): Promise<void> {
-    while (this.#pending.size) await Promise.allSettled([...this.#pending.values()].map(p => p.done));
+    let grew = true;
+    while (grew) {
+      const before = this.#pending.size;
+      await this.opts.engine.idle?.();
+      while (this.#pending.size) await Promise.allSettled([...this.#pending.values()].map(p => p.done));
+      grew = this.#pending.size > 0 && this.#pending.size > before;
+    }
   }
 
   #retryDelays(): number[] {

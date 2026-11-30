@@ -20,6 +20,10 @@ const RENEW = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('
 // Delete only our own lock: a stale host must never delete the new owner's lease.
 const RELEASE = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end";
 
+// The one running lease task per Lease (see Lease.run): a hook allows one task at a time.
+const leases = new WeakMap<Lease, Promise<void>>();
+const taskOf = (l: Lease): Promise<void> | undefined => leases.get(l);
+
 export class Lease {
   readonly key: string;
   private readonly redis: RedisClient;
@@ -50,6 +54,22 @@ export class Lease {
     return this.ownerId;
   }
 
+  /**
+   * Runs fn while this lease is held (SessionHost's onLost drains engine.idle before closing). A hook
+   * allows exactly one task at a time; a session has one socket, so that is the whole lifecycle.
+   */
+  static run<T>(lease: Lease, fn: () => T): Promise<T> {
+    let acquire!: () => void;
+    const prev = taskOf(lease) ?? Promise.resolve();
+    const settled = new Promise<void>(r => { acquire = r; });
+    const held = prev.then(() => settled);
+    leases.set(lease, held);
+    held.then(() => { if (leases.get(lease) === held) leases.delete(lease); }, () => {});
+    return prev.then(async () => {
+      try { return await fn(); } finally { acquire(); }
+    });
+  }
+
   /** Takes the lease; true also when we already hold it (TTL refreshed). */
   async acquire(): Promise<boolean> {
     if (this._held) {
@@ -58,6 +78,7 @@ export class Lease {
       if (!ok) return false;
       return true;
     }
+    // NX keeps the `set` overload that returns null when the key exists (not the JWT string).
     const ok = await this.redis.set(this.key, this.ownerId, { NX: true, PX: this.ttlMs });
     if (ok === null) {
       this._held = false;

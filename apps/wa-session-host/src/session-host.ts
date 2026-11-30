@@ -101,17 +101,31 @@ const HOLD_RETRY_DELAYS_MS = [100, 500, 2000];
  *     quarantine with bounded retries, then dropped with its wa id as the only log line.
  * Every other event type (connection, history_progress, groups, ...) goes to handler unchanged; history
  * messages are 'message' events with source 'history', so they take the same gate.
+ *
+ * Never miss (8.2): the chain also keeps a count of queued/running events; idle() resolves only when it
+ * is zero, so a graceful stop can wait for a message that is still inside the gate.
  */
-export function gatedEngine(engine: InboundEngine, gate: PrivacyGate, retryDelaysMs: number[] = HOLD_RETRY_DELAYS_MS): InboundEngine {
+export function gatedEngine(engine: InboundEngine, gate: PrivacyGate, retryDelaysMs: number[] = HOLD_RETRY_DELAYS_MS): InboundEngine & { idle(): Promise<void> } {
+  // Events queued or inside the gate (gate.done / quarantine hold): idle() waits while this is above
+  // zero (8.2 never miss: nothing is drained while one is in flight).
+  let inFlight = 0;
+  // The questions in flight, so idle() can wait for their answers without a polling timer.
+  const running = new Set<Promise<void>>();
   return {
     channel: engine.channel,
     downloadMedia: raw => engine.downloadMedia(raw),
     deleteForEveryone: (chatJid, waMessageId) => engine.deleteForEveryone(chatJid, waMessageId),
     fetchGroups: () => engine.fetchGroups(),
+    /** Resolves only when no event is queued and none is inside the gate (8.2 never miss). */
+    idle: async (): Promise<void> => {
+      // Loop until the count stops growing: an event received while waiting joins the next pass.
+      while (inFlight > 0) await Promise.allSettled([...running]);
+    },
     on(handler: (e: EngineEvent) => void): () => void {
       // One chain for every event: each waits for the previous one's answer, then the next starts.
       let chain: Promise<void> = Promise.resolve();
       return engine.on((e: EngineEvent) => {
+        inFlight++;
         chain = chain.then(async () => {
           if (e.type !== 'message') { handler(e); return; }
           const done = await gate.done().catch(() => false);
@@ -124,9 +138,10 @@ export function gatedEngine(engine: InboundEngine, gate: PrivacyGate, retryDelay
           }
           // Ids only: message text and phone numbers never reach a log line.
           console.warn('session-host: quarantine write failed, message held nowhere', e.message.waId, last instanceof Error ? last.name : 'error');
-        }).catch(() => {});
+        });
         // The chain is never rejected; a chain that fails anyway must not surface as an unhandled rejection.
-        void chain.catch(() => {});
+        const settled = chain.catch(() => {}).then(() => { inFlight--; running.delete(settled); });
+        running.add(settled);
       });
     },
   };
@@ -147,6 +162,8 @@ export class SessionHost {
   #release: Promise<ReleaseResult> | null = null;
   #stopping = false;
   #busy = new Set<string>();
+  /** The socket subscription (made on first start), so stop() detaches before draining. */
+  #unsub: (() => void) | null = null;
 
   constructor(o: SessionHostOptions) {
     this.o = o;
@@ -160,10 +177,12 @@ export class SessionHost {
       pool: o.pool, accountId: o.accountId, sessionId: o.sessionId, redis: o.redis, keys: o.keys,
       pipeline: o.pipeline, sleep, cachePrefix: o.cachePrefix,
       // Inbound subscribes to the GATED engine: every message is read against privacy_done before the
-      // inbox sees it and is held in quarantine otherwise (4.5).
+      // inbox sees it and is held in quarantine otherwise (4.5). The subscription is made on first
+      // start() (#rootHook), never from this constructor: a stop() that runs before start() must not
+      // leave a stale subscription behind (start() after stop() subscribes again).
       engine: gatedEngine({
         channel: o.engine.channel,
-        on: h => o.engine.on(h),
+        on: h => this.#rootHook(h),
         downloadMedia: raw => o.engine.downloadMedia(raw),
         deleteForEveryone: (chatJid, waMessageId) => o.engine.deleteForEveryone(chatJid, waMessageId),
         fetchGroups: () => o.engine.fetchGroups(),
@@ -176,6 +195,7 @@ export class SessionHost {
       // Inbound owns the engine subscription for every event; messages it stores itself, the rest here.
       onEngineEvent: e => { void this.#onControl(e).catch(() => {}); },
     });
+    // Never miss (8.2): drained before the pools/lease go (see #drain).
     this.policy = new ConnectionPolicy({
       pool: o.pool, accountId: o.accountId, sessionId: o.sessionId, engine: o.engine, pipeline: o.pipeline,
       wipe: o.wipe ?? (async () => {}), now, rand: o.rand,
@@ -200,6 +220,21 @@ export class SessionHost {
 
   #tenant: <T>(fn: (db: PoolClient) => Promise<T>) => Promise<T>;
   #sleepFn: (ms: number) => Promise<void>;
+
+  /** Waits until no engine event is queued in the gate chain and no message store is pending. */
+  async #drain(): Promise<void> {
+    // DrainMessages repeats the gate chain and the store queue until both are empty (8.2 never miss).
+    await this.inbound.drainMessages().catch(() => {});
+  }
+
+  /**
+   * Subscribes to the engine on first start(), then on every start() after a stop(). A hook detaches just
+   * this subscription, so a new socket never opens on top of an older one.
+   */
+  #rootHook(h: (e: EngineEvent) => void): () => void {
+    if (!this.#unsub) this.#unsub = this.o.engine.on(h);
+    return () => this.#unsub?.();
+  }
 
   /** Holds one message in quarantine (its own tenant transaction). Shared by onMessage and the engine gate. */
   #hold(m: NormalizedMessage): Promise<void> {
@@ -227,13 +262,16 @@ export class SessionHost {
     return true;
   }
 
-  /** Stops the socket, every timer, and gives the lease back; never throws. */
+  /** Stops the socket, drains every in-flight event, stops every timer and gives the lease back; never throws. */
   async stop(): Promise<void> {
     this.#stopping = true;
     for (const t of this.#timers) clearInterval(t);
     this.#timers = [];
+    // Never miss (8.2): stop the engine/timers first so no new event arrives, unsubscribe, then drain the
+    // gate chain AND the pending stores before the lease goes (a release stops the host from reading them).
     await this.#stopSocket();
     await this.inbound.stop().catch(() => {});
+    await this.#drain();
     if (this.#state === 'running') this.#state = 'stopped';
     await this.lease.release();
   }
@@ -250,6 +288,9 @@ export class SessionHost {
     const run = this.quarantine.release(this.#tenant, { accountId: this.o.accountId, sessionId: this.o.sessionId }, privateJids, aiOffJids)
       .finally(() => { this.#release = null; });
     this.#release = run;
+    // Never miss (8.2): the release holds the tenant rows a live store may wait on, so the messages
+    // already in flight in the gate are filed first; then none stay behind a release that has returned.
+    await this.#drain();
     const result = await run;
     // The gate's cached private list changed: nothing stale may answer for it.
     await this.inbound.invalidatePrivateList().catch(() => {});
@@ -283,6 +324,7 @@ export class SessionHost {
   async rebuild(_reason?: 'silent' | 'stuck_connecting' | 'daily'): Promise<void> {
     const state: SessionState = this.#state;
     if (!this.lease.held || state !== 'running') return;
+    // Never miss (8.2): the events of the old socket are stored before the new socket replays history.
     await this.#stopSocket();
     await this.#connect();
   }
@@ -309,10 +351,11 @@ export class SessionHost {
       // Unique per instance: two overlapped hosts of one session must never read as one owner (4.3).
       redis: this.o.redis, sessionId: this.o.sessionId, owner: `host-${this.o.sessionId}-${randomUUID()}`,
       // A lost lease stops the socket at once; the lease itself never connects or retries (4.3).
+      // `void`: the close must not wait on the engine's own event chain that reported the loss.
       onLost: () => {
         if (this.#state !== 'idle' && this.#state !== 'needs_relink') this.#state = 'lease_lost';
         // Judged now, not on a later promise: a new socket never opens without the lease (4.3).
-        this.#stopSocket();
+        void this.#stopSocket();
       },
     });
   }
