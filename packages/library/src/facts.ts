@@ -240,9 +240,10 @@ const PRICE_WORD_RE = /(?:\bprice\b|\u0627\u0644\u0633\u0639\u0631|\bselling\b|\
 const PRICE_QTY_RE = /\b(?:price|prices)\s*(?:list|per)\b/i;
 const CURRENCY_RE = new RegExp(CUR, 'i');
 
-// Size units. No lookbehind: in this V8 a positive lookbehind fails when the following match starts
-// right after a non-word character ("sq. ft" after a space), so the leading space is captured instead.
-const SIZE_UNIT_RE = /(?<leadBoundary>^|(?<=[^A-Za-z]))(?:sq\.?\s*ft|square\s+feet|\u0642\u062f\u0645\s+\u0645\u0631\u0628\u0639|square\s+met(?:er|re)s?|sq\.?\s*m|sqm|m2|\u0645\u062a\u0631\s+\u0645\u0631\u0628\u0639)(?![A-Za-z])/i;
+// Size units. No lookbehind and no leading boundary group: in this V8 an anchored alternation whose
+// left side is `\s` or a negated space class fails to match, so the left word edge is checked in
+// sizeNumber by looking at the character just before the unit.
+const SIZE_UNIT_RE = /(?:sq\.?\s*ft|square\s+feet|\u0642\u062f\u0645\s+\u0645\u0631\u0628\u0639|square\s+met(?:er|re)s?|sq\.?\s*m|sqm|m2|\u0645\u062a\u0631\s+\u0645\u0631\u0628\u0639)(?![a-zA-Z])/i;
 const QTY_UNIT_RE = /(?:\bsq\.\s*ft\b|\bsq\.\s*m\b)/i;
 const SIZE_ANY_RE = /(?:\bsq\.?\s*ft\b|\bsqft\b|\bsqm\b|\bsquare\s+feet\b|\bsquare\s+met(?:er|re)s?\b|\u0642\u062f\u0645\s+\u0645\u0631\u0628\u0639|\u0645\u062a\u0631\s+\u0645\u0631\u0628\u0639|\bbua\b|\bsize\b|\u0627\u0644\u0645\u0633\u0627\u062d\u0629)/i;
 const AREA_RE = /\barea\b/i;
@@ -411,17 +412,25 @@ function scrubLine(line: string, amounts: Amount[]): string {
 /** Size on a line: the number written just before the size unit ("1,150 sq ft", "120 sqm").
  *  `rest` is the ASCII numeric view of the line with prices/rents/dates blanked. */
 function sizeNumber(rest: string): { num: number; unit: string } | null {
-  const m = new RegExp(SIZE_UNIT_RE.source, 'i').exec(rest);
-  if (!m) return null;
-  const before = rest.slice(0, m.index);
-  const nums = [...before.matchAll(/(\d[\d,]*(?:\.\d+)?)/g)];
-  const last = nums[nums.length - 1];
-  if (!last || last.index === undefined) return null;
-  // the number must be adjacent to the unit (only spaces between)
-  if (before.slice(last.index + last[0].length).trim()) return null;
-  const num = Number(last[1].replace(/,/g, ''));
-  if (!Number.isFinite(num)) return null;
-  return { num, unit: m[0].trim() };
+  const re = new RegExp(SIZE_UNIT_RE.source, 'i');
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(rest))) {
+    // whole unit only: the character before it is not a letter ("sqft" inside "30sqftx" is skipped)
+    if (m.index > 0 && /[A-Za-z]/.test(rest[m.index - 1])) {
+      re.lastIndex = m.index + 1;
+      continue;
+    }
+    const before = rest.slice(0, m.index);
+    const nums = [...before.matchAll(/(\d[\d,]*(?:\.\d+)?)/g)];
+    const last = nums[nums.length - 1];
+    if (!last || last.index === undefined) return null;
+    // the number must be adjacent to the unit (only spaces between)
+    if (before.slice(last.index + last[0].length).trim()) return null;
+    const num = Number(last[1].replace(/,/g, ''));
+    if (!Number.isFinite(num)) return null;
+    return { num, unit: m[0].trim() };
+  }
+  return null;
 }
 
 function availabilityDraft(line: string): Draft | null {
@@ -435,12 +444,17 @@ function locationDraft(line: string): Draft | null {
   return value ? { field: 'location', valueText: value, valueNum: null, unit: null } : null;
 }
 
-function factFromLine(line: string): Draft | null {
+function factFromLine(line: string): Draft[] {
   const ascii = numericView(line);
   const amounts = findAmounts(ascii);
   const rest = scrubLine(line, amounts);
   const rentWords = RENT_ANY_RE.test(rest);
   const priceLabel = PRICE_WORD_RE.test(rest);
+
+  // Size on a "size" / "area" line is not a price, even without a currency ("Size: 1,150 sq ft"):
+  // the contract's size rule is "<number> sq ft|sqft|..." and a bare number >= 1,000 is only a price
+  // on a line with no size label and no currency.
+  const sizeLabel = SIZE_ANY_RE.test(rest) || AREA_RE.test(rest);
 
   // price / rent: the first price-like amount, labelled by price words or by rent words near it
   const amount = amounts[0];
@@ -449,21 +463,35 @@ function factFromLine(line: string): Draft | null {
     const after = rest.slice(amount.end);
     const rentNear = RENT_WORD_RE.test(before) || RENT_WORD_RE.test(after) || after.includes(AR_YEARLY);
     const valueText = tidy(line.slice(amount.start, amount.end));
-    if (rentNear) return { field: 'rent', valueText, valueNum: amount.num, unit: 'AED' };
-    if (priceLabel || CURRENCY_RE.test(ascii.slice(amount.start, amount.end))) {
-      return { field: 'price', valueText, valueNum: amount.num, unit: 'AED' };
+    const hasCurrency = CURRENCY_RE.test(ascii.slice(amount.start, amount.end));
+    if (rentNear) {
+      // the same line may also carry a status word ("Also available for rent at ...")
+      const availOnRent = availabilityDraft(rest);
+      const rent: Draft = { field: 'rent', valueText, valueNum: amount.num, unit: 'AED' };
+      return availOnRent ? [rent, availOnRent] : [rent];
     }
+    const priceOrRent: Draft | null = (priceLabel || hasCurrency)
+      ? { field: 'price', valueText, valueNum: amount.num, unit: 'AED' }
+      : null;
+    if (priceOrRent) {
+      // the same line may also carry a status word ("Also available for rent at ...")
+      const avail = availabilityDraft(rest);
+      return avail ? [priceOrRent, avail] : [priceOrRent];
+    }
+    // on a "size" / "area" line without a currency the bare number >= 1,000 is a size, not a price
+    // ("Size: 1,150 sq ft"); scrubLine blanked it, so the size rules below read the raw line
+    if (!sizeLabel) return [];
   }
 
   // size: "<n> sq ft|sqft|sqm|square feet|Ù‚Ø¯Ù… Ù…Ø±Ø¨Ø¹" -- the number sits just before the unit
-  const size = sizeNumber(rest);
+  const size = sizeNumber(rest) ?? sizeNumber(numericView(scrubLine(line, [])));
   if (size) {
     // valueText = the size as written, from its number to its unit ("1,150 sq ft")
     const at = line.search(/(?:\d|\u0660-\u0669|\u06F0-\u06F9)[\d,.\u0660-\u0669\u06F0-\u06F9\u066C\s]*(?:sq|square|m2|\u0642\u062f\u0645|\u0645\u062a\u0631)/i);
     const sliceStart = at > 0 ? at : 0;
     const valueText = tidy(line.slice(sliceStart)).replace(/^[:|]\s*/, '');
     void sliceStart;
-    return { field: 'size', valueText, valueNum: size.num, unit: sizeUnit(size.unit) };
+    return [{ field: 'size', valueText, valueNum: size.num, unit: sizeUnit(size.unit) }];
   }
 
   // bedrooms: "2 bedroom", "2BR", "3 BR", "2 ØºØ±Ù"; studio -> 0
@@ -472,23 +500,23 @@ function factFromLine(line: string): Draft | null {
     const n = Number(beds[1] ?? beds[2]);
     if (Number.isFinite(n)) {
       const kind = /\u063a\u0631\u0641/.test(beds[0]) ? '\u063a\u0631\u0641' : tidy(beds[0]).replace(/^[\d\s-]+/, '');
-      return { field: 'bedrooms', valueText: `${n} ${kind}`, valueNum: n, unit: 'br' };
+      return [{ field: 'bedrooms', valueText: `${n} ${kind}`, valueNum: n, unit: 'br' }];
     }
   }
   if (STUDIO_RE.test(rest)) {
-    return { field: 'bedrooms', valueText: 'studio', valueNum: 0, unit: 'br' };
+    return [{ field: 'bedrooms', valueText: 'studio', valueNum: 0, unit: 'br' }];
   }
 
   // availability: labelled status, then the keywords anywhere on the line
   const status = /^\s*(?:status|availability|\u0627\u0644\u062d\u0627\u0644\u0629)\s*:/i.exec(line);
   if (status) {
     const avail = availabilityDraft(line.slice(status[0].length));
-    if (avail) return avail;
+    if (avail) return [avail];
   }
   const avail = availabilityDraft(line);
-  if (avail) return avail;
+  if (avail) return [avail];
 
-  return null;
+  return [];
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -531,9 +559,13 @@ function textFacts(doc: ParsedDoc, listing: string | null, asOf: string, validUn
     const line = raw.trim();
     if (!line || line.startsWith('|')) continue;
     const source = cut(line);
-    // one draft per line (price/rent first), then location / availability lines
-    const d = factFromLine(line) ?? locationDraft(line);
-    if (d) out.push(fact(listing, d, source, asOf, validUntil));
+    // price/rent/size/bedrooms/availability from the line (some lines carry two), then location lines
+    const drafts = factFromLine(line);
+    if (drafts.length === 0) {
+      const loc = locationDraft(line);
+      if (loc) drafts.push(loc);
+    }
+    for (const d of drafts) out.push(fact(listing, d, source, asOf, validUntil));
   }
   return out;
 }
