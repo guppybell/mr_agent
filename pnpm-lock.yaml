@@ -84,6 +84,9 @@ importers:
 
   packages/importer:
     dependencies:
+      '@aws-sdk/client-s3':
+        specifier: ^3.1176.0
+        version: 3.1176.0
       '@mr-agent/core':
         specifier: workspace:*
         version: link:../core
@@ -99,6 +102,9 @@ importers:
 
   packages/library:
     dependencies:
+      '@aws-sdk/client-s3':
+        specifier: ^3.1176.0
+        version: 3.1176.0
       '@mr-agent/db':
         specifier: workspace:*
         version: link:../db

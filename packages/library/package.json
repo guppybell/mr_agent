@@ -3,9 +3,15 @@
   "private": true,
   "type": "module",
   "description": "Listing library: chunking, embeddings (interface + fake), fact extraction with dates, hybrid search (pgvector + tsvector) over listing_facts.",
-  "scripts": { "test": "vitest run", "typecheck": "tsc -p ." },
-  "exports": { ".": "./src/index.ts" },
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc -p ."
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
   "dependencies": {
+    "@aws-sdk/client-s3": "^3.1176.0",
     "@mr-agent/db": "workspace:*",
     "@mr-agent/shared": "workspace:*"
   }
