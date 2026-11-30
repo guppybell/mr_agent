@@ -340,7 +340,7 @@ async function startMain(over: Partial<MainDeps> = {}) {
   const db = fakeDb();
   const logger = captureLogger();
   const queue = fakeQueue();
-  const app = await startBrain({ env: ENV, model, dbModule: db.module, logger, promiseQueue: queue.queue, ...over });
+  const app = await startBrain({ env: ENV, model, dbModule: db.module, logger, promiseQueue: queue.queue, port: 0, ...over });
   return { app, calls, db, logger, queue, base: `http://127.0.0.1:${app.port}` };
 }
 describe('main.ts wiring', () => {
@@ -370,9 +370,9 @@ describe('main.ts wiring', () => {
     const db = fakeDb();
     const logger = captureLogger();
     const model = (await import('@mr-agent/brain')).fakeModel();
-    const app = await startBrain({ env: ENV, model, logger, importer: async () => db.module, promiseQueue: fakeQueue().queue });
+    const app = await startBrain({ env: ENV, model, logger, importer: async () => db.module, promiseQueue: fakeQueue().queue, port: 0 });
     try {
-      expect(app.port).toBe(PORTS.brain);
+      expect(app.port).toBeGreaterThan(0); // any free port: the fixed 4100 is asserted once in 'startup'
       expect((await post(`http://127.0.0.1:${app.port}`, validBody())).status).toBe(500);
       expect(db.calls.some(c => c.fn === 'enqueueSend')).toBe(false);
     } finally {
@@ -384,13 +384,32 @@ describe('main.ts wiring', () => {
       .rejects.toMatchObject({ code: 'enqueue_send_missing' });
   });
 
-  it('fails clearly when @mr-agent/db cannot be imported (not built yet)', async () => {
+  it('fails clearly when the db import throws, and wires the real @mr-agent/db exports when no dbModule is passed', async () => {
+    // An import that throws (package missing on a broken deploy) still fails clearly, never halfway.
     await expect(loadDbModule(async () => { throw new Error('Cannot find package @mr-agent/db'); }))
       .rejects.toMatchObject({ code: 'db_module_missing' });
     await expect(loadDbModule(async () => { throw new Error('boom'); })).rejects.toBeInstanceOf(StartupError);
-    // Real import of the current @mr-agent/db: it has no enqueueSend yet, so wiring must fail clearly.
-    await expect(startBrain({ env: ENV, model: (await import('@mr-agent/brain')).fakeModel(), logger: captureLogger(), promiseQueue: fakeQueue().queue }))
-      .rejects.toMatchObject({ code: 'enqueue_send_missing' });
+
+    // @mr-agent/db ships the pipeline exports now: the brain's own dynamic import (no dbModule, no importer
+    // override) must yield the real enqueueSend, and startBrain must wire it instead of failing startup.
+    const db = await import('@mr-agent/db');
+    const real = await loadDbModule();
+    expect(typeof db.withTenant).toBe('function');
+    expect(resolveEnqueueSend(real)).toBe(db.enqueueSend);
+
+    const logger = captureLogger();
+    const model = (await import('@mr-agent/brain')).fakeModel();
+    const app = await startBrain({ env: ENV, model, logger, promiseQueue: fakeQueue().queue, port: 0 });
+    try {
+      // Started on a free port with the real db module wired: it serves instead of refusing to start.
+      expect(app.port).toBeGreaterThan(0);
+      // The fake, empty database makes the draft fail with the fixed code; the real enqueueSend is wired
+      // but never reached, so nothing is sent.
+      expect((await post(`http://127.0.0.1:${app.port}`, validBody())).status).toBe(500);
+      expect(logger.text()).toContain('brain.ready');
+    } finally {
+      await app.close();
+    }
   });
 
   it('fails clearly when enqueueSend is missing from @mr-agent/db', () => {
@@ -404,7 +423,7 @@ describe('main.ts wiring', () => {
     await expect(startBrain({ env: noRedis, dbModule: fakeDb().module, logger: captureLogger() }))
       .rejects.toMatchObject({ code: 'missing_redis_url' });
     // Fake mode needs no Redis at all.
-    const fakeApp = await startBrain({ env: { ...noRedis, BRAIN_FAKE: '1' }, logger: captureLogger() });
+    const fakeApp = await startBrain({ env: { ...noRedis, BRAIN_FAKE: '1' }, logger: captureLogger(), port: 0 });
     await fakeApp.close();
     // The real queue was passed in: close() closes it exactly once.
     const { app, queue } = await startMain();
@@ -491,7 +510,7 @@ describe('main.ts wiring', () => {
   it('starts, serves the route with the wired env, and never sends when the pipeline holds the draft', async () => {
     const { app, calls, db, logger, base } = await startMain();
     try {
-      expect(app.port).toBe(PORTS.brain);
+      expect(app.port).toBeGreaterThan(0); // any free port: the fixed 4100 is asserted once in 'startup'
       const res = await post(base, validBody());
       // No chat in this (fake, empty) database: the pipeline fails and the service answers 500, no text leaked.
       expect([200, 500]).toContain(res.status);
