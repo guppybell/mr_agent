@@ -1,7 +1,7 @@
 {
   "extends": "../../tsconfig.base.json",
   "compilerOptions": {
-    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "lib": ["DOM", "DOM.Iterable", "ES2015.Core", "ES2019.String"],
     "jsx": "preserve",
     "allowJs": false,
     "types": ["node", "react", "react-dom"],

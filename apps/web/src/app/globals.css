@@ -1,0 +1,53 @@
+/* Mr. Agent screens: plain black and white, system font, no design work (decision D3). */
+:root {
+  color-scheme: light dark;
+  --fg: #000;
+  --bg: #fff;
+  --line: #000;
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  padding: 0;
+  color: var(--fg);
+  background: var(--bg);
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  font-size: 16px;
+  line-height: 1.4;
+}
+
+a { color: inherit; text-decoration: underline; }
+
+nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75em;
+  align-items: center;
+  padding: 0.5em 1em;
+  border-bottom: 1px solid var(--line);
+}
+
+main { padding: 1em; }
+
+button, input, textarea, select {
+  font: inherit;
+  color: inherit;
+  background: var(--bg);
+}
+
+button {
+  border: 1px solid var(--line);
+  padding: 0.25em 0.75em;
+  cursor: pointer;
+}
+
+table { border-collapse: collapse; width: 100%; }
+th, td { border-bottom: 1px solid var(--line); text-align: left; padding: 0.25em 0.5em; }
+
+[role="alert"] { border: 1px solid var(--line); padding: 0.5em; }
+
+@media (prefers-color-scheme: dark) {
+  :root { --fg: #fff; --bg: #000; --line: #fff; }
+}
