@@ -1,5 +1,4 @@
 # S2 Pipeline + API: notes (2026-11-30, round 2). NOT COMPLETE
-
 Test result: 226/226 pass (15 files), tsc clean for packages/db, apps/api, apps/workers.
 `node scripts/check.mjs --tsc=packages/db,apps/api,apps/workers packages/db/test apps/api/test apps/workers/test`
 
@@ -17,7 +16,6 @@ workers' single-item processing (not yet called by anything).
 - Workers claim loop. Branch cw/j-mx3f9acl (failed, has stray files). Wake-up helper: cw/j-mx38a1rl (1 test fails).
 - End-to-end test and two-tenant API leak test: never ran. The brief's "done when" is not met.
 Stopped because the kit's shared $5 daily cap was reached ($5.29, UTC day); not overridden. Claim loop retry never started.
-
 ## Faked in tests
 Brain, queues, blob store, session host/supervisor, push sender, drafts table (copy of S3's 300_brain.sql).
 
