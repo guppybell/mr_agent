@@ -100,7 +100,7 @@ async function fakeMode(args: Record<string, string | true>) {
     const t0 = Date.now();
     const sampler = setInterval(() => {
       const rss = process.memoryUsage().rss;
-      const atMs = (Date.now() - t0) * speed;
+      const atMs = (Date.now() - t0) * speed;   // memory samples are in simulated time, like traffic atMs
       for (const s of sessions) s.memory.push({ sessionKey: s.profile, atMs, rssBytes: rss });
     }, 2000);
     try {
