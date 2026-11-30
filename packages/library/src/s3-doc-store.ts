@@ -174,10 +174,21 @@ export interface UploadDocResult {
 
 /** Stored s3_key of a document row in this account (null when there is none). */
 async function storedKey(pool: Pool, accountId: string, docId: string): Promise<string | null> {
+  const found = await docRowKey(pool, accountId, docId);
+  return found === null ? null : found.s3Key;
+}
+
+/**
+ * The row of a document in this account: `null` when no such row exists (unknown id or another
+ * account), otherwise its s3_key, which may itself be null when no file was ever stored.
+ */
+async function docRowKey(
+  pool: Pool, accountId: string, docId: string,
+): Promise<{ s3Key: string | null } | null> {
   return withTenant(pool, accountId, async (db) => {
     const r = await db.query<{ s3_key: string | null }>(
       'SELECT s3_key FROM library_docs WHERE id = $1::uuid', [docId]);
-    return r.rows.length === 0 ? null : r.rows[0].s3_key;
+    return r.rows.length === 0 ? null : { s3Key: r.rows[0].s3_key };
   });
 }
 
@@ -236,15 +247,17 @@ export async function uploadDocument(
 
 /**
  * Deletes a document of this account: its file first (so a failed delete leaves the row and the
- * file consistent), then the row with every chunk and fact. Returns false for an unknown id or a
- * document of another account. Deleting a missing file is not an error.
+ * file consistent), then the row with every chunk and fact. Returns false only when no such row
+ * exists in this account (unknown id or another account); a row without an s3_key (failed upload,
+ * or a doc made by createDoc only) still gets its file, under the docKeyFor fallback, and the row
+ * removed. Deleting a missing file is not an error.
  */
 export async function removeDocument(pool: Pool, store: DocStore, accountId: string, docId: string): Promise<boolean> {
   if (typeof docId !== 'string' || !UUID.test(docId)) return false;
   const key = docKeyFor(accountId, docId);
-  const found = await storedKey(pool, accountId, docId);
+  const found = await docRowKey(pool, accountId, docId);
   if (found === null) return false;
-  await store.delete(found || key);
+  await store.delete(found.s3Key || key);
   await deleteDoc(pool, accountId, docId);
   return true;
 }

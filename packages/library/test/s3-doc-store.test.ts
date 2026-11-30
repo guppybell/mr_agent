@@ -222,6 +222,37 @@ describe('removeDocument', () => {
     expect(await removeDocument(pool, store, A.accountId, r.docId)).toBe(true);
   });
 
+  it('removes a doc whose row has no s3_key, deleting the docKeyFor fallback key', async () => {
+    // createDoc only: a row with no stored file (failed upload or doc made without bytes).
+    let docId = '';
+    await withTenant(pool, A.accountId, async (tx) => {
+      const r = await tx.query<{ id: string }>(
+        "INSERT INTO library_docs (account_id, title) VALUES ($1::uuid, 'No file') RETURNING id", [A.accountId]);
+      docId = r.rows[0].id;
+    });
+    const key = docKeyFor(A.accountId, docId);
+    await store.put(key, bytes());
+    cleanup.push(key);
+    const got = await row(A.accountId, docId);
+    expect(got?.s3_key).toBeNull();
+    expect(await store.get(key)).not.toBeNull();
+    expect(await removeDocument(pool, store, A.accountId, docId)).toBe(true);
+    expect(await row(A.accountId, docId)).toBeNull();
+    expect(await store.get(key)).toBeNull();
+  });
+
+  it('a doc without s3_key in another account is not removed', async () => {
+    let docId = '';
+    await withTenant(pool, A.accountId, async (tx) => {
+      const r = await tx.query<{ id: string }>(
+        "INSERT INTO library_docs (account_id, title) VALUES ($1::uuid, 'No file B') RETURNING id", [A.accountId]);
+      docId = r.rows[0].id;
+    });
+    expect(await removeDocument(pool, store, B.accountId, docId)).toBe(false);
+    expect(await row(A.accountId, docId)).not.toBeNull();
+    expect(await removeDocument(pool, store, A.accountId, docId)).toBe(true);
+  });
+
   it('unknown or invalid ids remove nothing and return false', async () => {
     expect(await removeDocument(pool, store, A.accountId, randomUUID())).toBe(false);
     expect(await removeDocument(pool, store, A.accountId, 'nope')).toBe(false);
