@@ -5,3 +5,4 @@ export * from './facts.ts';
 export * from './embed.ts';
 export * from './parser-client.ts';
 export * from './store.ts';
+export * from './s3-doc-store.ts';

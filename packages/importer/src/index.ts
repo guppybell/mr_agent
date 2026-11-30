@@ -9,3 +9,4 @@ export * from './style';
 export * from './raw-store';
 export * from './pipeline';
 export * from './style-source';
+export * from './s3-raw-store';
