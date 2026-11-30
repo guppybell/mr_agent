@@ -356,11 +356,45 @@ describe.sequential('collectStyleSamples', () => {
   }, 60_000);
 
   it('writes nothing (style_samples belongs to S3)', async () => {
-    await collectStyleSamples(db.app, A.accountId);
-    const row = await withTenant(db.app, A.accountId, (c) =>
-      c.query<{ n: number }>("SELECT count(*)::int n FROM pg_tables WHERE tablename = 'style_samples'"),
+    // style_samples belongs to S3 (it owns its columns and forced RLS). The table may or may not
+    // exist here; either way collectStyleSamples must only READ. Count rows as the table owner,
+    // which bypasses forced RLS, so a row written through any path would be seen.
+    await db.owner.query(
+      `CREATE TABLE IF NOT EXISTS style_samples (
+         id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+         account_id uuid NOT NULL REFERENCES accounts(id),
+         created_at timestamptz NOT NULL DEFAULT now()
+       )`,
     );
-    expect(row.rows[0].n).toBe(0);
+    await db.owner.query('GRANT SELECT, INSERT ON style_samples TO app_user');
+    // Forced RLS on the owner as well: rows are only visible with app.account_id set (or to a superuser).
+    await db.owner.query('ALTER TABLE style_samples ENABLE ROW LEVEL SECURITY');
+    await db.owner.query('ALTER TABLE style_samples FORCE ROW LEVEL SECURITY');
+    await db.owner.query(
+      `DO $$ BEGIN
+         IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE tablename = 'style_samples') THEN
+           CREATE POLICY style_samples_tenant ON style_samples
+             USING (account_id = current_setting('app.account_id', true)::uuid)
+             WITH CHECK (account_id = current_setting('app.account_id', true)::uuid);
+         END IF;
+       END $$`,
+    );
+    // Count every row of the table: a superuser owner sees rows even under forced RLS.
+    const count = async (): Promise<number> => {
+      const r = await db.owner.query<{ n: number }>('SELECT count(*)::int n FROM style_samples');
+      return r.rows[0].n;
+    };
+    // Also count withTenant as an app user, which only ever sees rows of the account it is given.
+    const countTenant = async (accountId: string): Promise<number> =>
+      withTenant(db.app, accountId, async (c) => {
+        const r = await c.query<{ n: number }>('SELECT count(*)::int n FROM style_samples');
+        return Number(r.rows[0].n);
+      });
+    const beforeSamples = await count();
+    const beforeTenant = await countTenant(A.accountId);
+    await collectStyleSamples(db.app, A.accountId);
+    expect(await count()).toBe(beforeSamples);
+    expect(await countTenant(A.accountId)).toBe(beforeTenant);
     const msgs = await withTenant(db.app, A.accountId, (c) =>
       c.query<{ n: number }>('SELECT count(*)::int n FROM messages'),
     );
