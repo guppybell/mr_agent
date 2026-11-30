@@ -14,7 +14,8 @@
   "dependencies": {
     "@mr-agent/brain": "workspace:*",
     "@mr-agent/db": "workspace:*",
-    "@mr-agent/shared": "workspace:*"
+    "@mr-agent/shared": "workspace:*",
+    "bullmq": "^6.7.10"
   },
   "devDependencies": {
     "tsx": "^4.23.15"
