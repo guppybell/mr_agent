@@ -74,6 +74,17 @@ describe('Nav', () => {
     Object.defineProperty(window, 'location', { configurable: true, value: realLocation });
   });
 
+  it('re-checks the token store when the pathname changes after sign-in', async () => {
+    pathname = '/sign-in';
+    const { rerender } = render(<Nav />);
+    expect(screen.queryByRole('navigation', { name: 'Main' })).toBeNull();
+    // Sign in while still on /sign-in, then client-side navigate to /inbox; Nav stays mounted.
+    signedIn();
+    pathname = '/inbox';
+    rerender(<Nav />);
+    expect(await screen.findByRole('button', { name: 'Sign out' })).toBeTruthy();
+  });
+
   it('is hidden on /sign-in', () => {
     pathname = '/sign-in';
     const { container } = render(<Nav signedIn={true} />);

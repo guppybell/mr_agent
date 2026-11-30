@@ -17,14 +17,16 @@ const LINKS: Array<{ href: string; label: string }> = [
 
 /**
  * Top navigation: plain links, a text marker for the live connection ("live" / "offline") and a
- * sign-out button. Hidden on /sign-in. Signed-in state is resolved on mount from the token store;
+ * sign-out button. Hidden on /sign-in. Signed-in state is resolved from the token store on mount and
+ * again whenever the pathname changes (the nav stays mounted across client-side navigation, so a
+ * sign-in on /sign-in that then navigates to /inbox must re-check the store);
  * the `signedIn` prop (tests, stories) still overrides the detected token state.
  */
 export default function Nav({ signedIn: signedInProp }: { signedIn?: boolean } = {}) {
   const pathname = usePathname() ?? '';
   const live = useLiveStatus();
   const [detected, setDetected] = useState(false);
-  useEffect(() => { setDetected(getApi().isSignedIn()); }, []);
+  useEffect(() => { setDetected(getApi().isSignedIn()); }, [pathname]);
   const signedIn = signedInProp ?? detected;
 
   if (pathname.startsWith('/sign-in')) return null; // the sign-in screen has no nav
