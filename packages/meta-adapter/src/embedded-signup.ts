@@ -6,8 +6,12 @@
 //    effects it asks for, so the Web/official channel invariant (R11) stays in one place;
 //  - contacts sync (smb_app_state_sync) then history sync run each EXACTLY ONCE. A request is recorded
 //    in the progress only after Meta answered it with a request id, and the progress also keeps a ledger
-//    of the calls that were answered, so a retried request can never become a second once-only call
-//    (smb_app_data runs once per sync type: a re-run needs offboarding and full re-onboarding, r09);
+//    of the calls Meta answered, so a retried request can never become a second once-only call
+//    (smb_app_data runs once per sync type: a re-run needs offboarding and full re-onboarding, r09).
+//    Meta documents no "sync already ran" answer: every Graph error (including HTTP 400 without a code)
+//    is thrown as a typed failure that leaves the sync undone and resumable;
+//  - the agent's checklist (plan 5.3 step 1) is never assumed: run() takes checklistAccepted and
+//    refuses to start from web_linked without it, with no Graph call and no code exchange;
 //  - the access token goes straight to the injected TokenSaver; only a reference is kept and returned;
 //  - a failure leaves a resumable progress; resume() never repeats a once-only sync. Failures are typed;
 //    their messages carry step names and Graph codes only, never a token or message text (none is ever
@@ -136,11 +140,6 @@ function fail(step: SignupStep, e: unknown): EmbeddedSignupError | SignupContrac
   return new EmbeddedSignupError(step, null, true);
 }
 
-const NOT_SUPPORTED = new Set<number>([
-  META_CODES.firstContactOrCompanion, // 131060 is expected (a new lead's first message), never an alarm
-  META_CODES.historyDeclined, // 2593109 is its own event (history_declined), not a failure of this step
-]);
-
 const stepOf = (syncType: 'smb_app_state_sync' | 'history'): SignupStep => (syncType === 'history' ? 'history_sync' : 'contacts_sync');
 
 /** Opaque id kept when a once-only sync was answered but its request id never reached the machine. */
@@ -169,16 +168,25 @@ export class EmbeddedSignupRunner {
   /**
    * r10 steps 4-7 in order: exchange the code (step 5), subscribe our app to the WABA, signup_finished,
    * contacts sync, then history sync, verify the number. `input` holds the assets from the Embedded
-   * Signup session event (FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING: waba_id, phone_number_id, code).
+   * Signup session event (FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING: waba_id, phone_number_id, code) and
+   * the agent's own answer to the checklist (plan 5.3 step 1).
    */
-  async run(p: SignupProgress, input: { code: string; wabaId: string; phoneNumberId: string }): Promise<SignupResult> {
+  async run(
+    p: SignupProgress,
+    input: { code: string; wabaId: string; phoneNumberId: string; checklistAccepted: boolean },
+  ): Promise<SignupResult> {
+    // plan 5.3 step 1: the checklist is the agent's decision, never assumed. Without it from web_linked
+    // nothing is done: the state machine refuses the start, no Graph call is made and no code is exchanged.
+    if (p.snapshot.state === 'web_linked' && !input.checklistAccepted) {
+      throw new SignupStateError('checklist_not_accepted', p.snapshot.state);
+    }
     try {
       if (!p.code && !p.token) p.code = input.code;
       // step 1-4 of plan 5.3: consent, then Meta's unlink of our Web socket, then the signup assets.
       // A progress resumed mid-signup is already unlink_pending; from web_linked the start signup
-      // holds sends and expects the (normal) Web close.
+      // holds sends and expects the (normal) Web close, but only when the checklist was accepted.
       if (p.snapshot.state === 'web_linked' || p.snapshot.state === 'unlink_pending') {
-        this.apply(p, { type: 'start_signup', checklistAccepted: true });
+        this.apply(p, { type: 'start_signup', checklistAccepted: input.checklistAccepted });
       }
       // a stored id always belongs to the account (the store never trusts a reference from another tenant)
       this.apply(p, { type: 'signup_finished', wabaId: input.wabaId, phoneNumberId: input.phoneNumberId });
@@ -195,8 +203,8 @@ export class EmbeddedSignupRunner {
   /**
    * Continues a failed run from its saved progress. A sync the machine already saw answered is never
    * repeated; without a recorded request id (lost after Meta answered), the saved progress is retried in
-   * order: contacts before history, then an unfinished verify. On the Cloud API a repeat sync request is
-   * refused (HTTP 400 with no Graph code), which is treated as "already ran": once-only still holds.
+   * order: contacts before history, then an unfinished verify. A sync request that Meta refused is a
+   * typed failure and leaves the work undone, so the history sync stays resumable until Meta answers ok.
    */
   async resume(p: SignupProgress): Promise<SignupResult> {
     const s = p.snapshot;
@@ -306,14 +314,11 @@ export class EmbeddedSignupRunner {
     try {
       ({ requestId } = await this.opts.graph.smbAppData(phoneNumberId, syncType));
     } catch (e) {
-      if (e instanceof GraphError && e.httpStatus === 400 && e.code === null) {
-        // the Cloud API refuses a second sync of the same type without a code: treat as already run
-        p.calls[syncType === 'history' ? 'history' : 'contacts'] = true;
-        return;
-      }
-      if (e instanceof GraphError && e.code !== null && NOT_SUPPORTED.has(e.code)) return;
+      // Meta documents no "already ran" answer: every Graph error is a typed, resumable failure and the
+      // ledger is left untouched, so p.calls records only calls Meta answered with success.
       throw fail(step, e);
     }
+    // ledger first: a call Meta answered counts as done even if its id never arrived
     p.calls[syncType === 'history' ? 'history' : 'contacts'] = true;
     if (!requestId) throw new SignupContractError(step, 'no_request_id'); // the call ran; the ledger remembers it
     this.apply(p, { type: syncType === 'history' ? 'history_sync_requested' : 'contacts_sync_requested', requestId });

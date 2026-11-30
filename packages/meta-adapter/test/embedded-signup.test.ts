@@ -94,7 +94,7 @@ function setup(script: Script = {}, now = 1_000_000) {
   return { ...g, saved, clock, runner };
 }
 
-const input = { code: CODE, wabaId: WABA_ID, phoneNumberId: PHONE_NUMBER_ID };
+const input = { code: CODE, wabaId: WABA_ID, phoneNumberId: PHONE_NUMBER_ID, checklistAccepted: true };
 
 /** The whole object graph as a string: used to prove the token never lives in the progress or a result. */
 const dump = (v: unknown): string => JSON.stringify(v) + JSON.stringify(Object.values(v as object));
@@ -306,7 +306,7 @@ describe('resumable failures', () => {
     expect(r.progress.snapshot.historyRequestId?.startsWith('lost-')).toBe(true);
   });
 
-  it('a refused repeat (HTTP 400, no code) counts as already run: no second once-only call', async () => {
+  it('a code-less 400 on history is a typed failure: the sync is not done and stays resumable', async () => {
     const calls: string[] = [];
     const graph: GraphApi = {
       ...fakeGraph().graph,
@@ -318,14 +318,32 @@ describe('resumable failures', () => {
     };
     const runner = new EmbeddedSignupRunner({ graph, saveToken: async () => undefined, nowMs: () => 1, accountId: 'acc-1' });
     const p = initProgress('acc-1');
-    const r = await runner.run(p, input);
-    expect(r.outcome).toBe('api_active');
-    expect(p.calls.history).toBe(true); // a 400 without a code: the once-only call already ran
-    expect(p.snapshot.historyRequestId?.startsWith('lost-')).toBe(true);
-
-    await runner.resume(p);
+    const err = await runner.run(p, input).catch((e: unknown) => e as EmbeddedSignupError);
+    // Meta documents no "already ran" answer: the error is thrown, never swallowed
+    expect(err).toBeInstanceOf(EmbeddedSignupError);
+    expect(err).toMatchObject({ step: 'history_sync', code: null });
+    expect(p.calls).toEqual({ contacts: true, history: false }); // the ledger only counts answered calls
+    expect(p.snapshot.historyRequestId).toBeNull();
+    expect(p.snapshot.state).toBe('coexist_onboarded');
+    expect(p.snapshot.sendChannel).toBe('none');
     expect(calls.filter((c) => c === 'history')).toHaveLength(1);
+
+    // resumable: a later attempt asks for history again, contacts is never repeated
+    const again = await runner.resume(p).catch((e: unknown) => e as Error);
+    expect(again).toBeInstanceOf(EmbeddedSignupError);
+    expect(calls.filter((c) => c === 'history')).toHaveLength(2);
     expect(calls.filter((c) => c === 'smb_app_state_sync')).toHaveLength(1);
+    expect(p.calls.history).toBe(false);
+  });
+
+  it('a Graph code with no documented meaning (131060) on a sync is thrown, not swallowed', async () => {
+    const t = setup({ history: [new GraphError(400, 131060, null, null)] });
+    const p = initProgress('acc-1');
+    const err = await t.runner.run(p, input).catch((e: unknown) => e as EmbeddedSignupError);
+    expect(err).toBeInstanceOf(EmbeddedSignupError);
+    expect(err).toMatchObject({ step: 'history_sync', code: 131060 });
+    expect(p.calls.history).toBe(false);
+    expect(p.snapshot.historyRequestId).toBeNull();
   });
 });
 
@@ -395,6 +413,24 @@ describe('state and inputs', () => {
     await expect(t.runner.run(p, input)).rejects.toBeInstanceOf(SignupStateError);
     expect(JSON.stringify(p.snapshot)).toBe(before);
     expect(t.calls).toEqual([]);
+  });
+
+  it('the checklist is never assumed: run without it from web_linked makes no call and keeps the code', async () => {
+    const t = setup();
+    const p = initProgress('acc-1');
+    const before = JSON.stringify(p.snapshot);
+    const err = await t.runner.run(p, { ...input, checklistAccepted: false }).catch((e: unknown) => e as Error);
+    expect(err).toBeInstanceOf(SignupStateError);
+    expect(err).toMatchObject({ code: 'checklist_not_accepted', state: 'web_linked' });
+    expect(JSON.stringify(p.snapshot)).toBe(before); // still web_linked, sends on Web
+    expect(p.code).toBeNull(); // nothing exchanged
+    expect(p.token).toBeNull();
+    expect(t.calls).toEqual([]); // no exchange, no subscribe, no sync
+
+    // once the agent does accept the checklist the same progress starts normally
+    const r = await t.runner.run(p, { ...input, checklistAccepted: true });
+    expect(r.outcome).toBe('api_active');
+    expect(t.calls[0]).toBe('exchangeCode');
   });
 
   it('resume of a web_linked progress is not resumable', async () => {
