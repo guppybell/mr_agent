@@ -183,15 +183,13 @@ export async function countDeadLetters(db: PoolClient): Promise<number> {
 
 /** Queue depth for the ops screen: pending rows and how long the oldest has been waiting. */
 export async function backlogStats(db: PoolClient, now: Date = new Date()): Promise<{ pending: number; oldestAgeMs: number }> {
-  // Only rows a worker could pick up right now (due at `now`) count: a chat's backed-off head hides the
-  // rows behind it, so those are not backlog either. Oldest = earliest next_attempt_at of those rows.
+  // Plan 8.2 step 9: every row still waiting counts: all 'pending' rows, not just the chat heads a claimer
+  // could take now, because rows behind a backing-off head are backlog too. Oldest = earliest next_attempt_at
+  // over those rows (clamped to 0 if a row is not yet due).
   const r = await db.query<{ pending: number; oldest: Date | null }>(
     `SELECT count(*)::int AS pending, min(w.next_attempt_at) AS oldest
        FROM inbox_work w
-      WHERE w.status = 'pending'
-        AND w.next_attempt_at <= $1::timestamptz
-        AND w.seq = (SELECT min(p.seq) FROM inbox_work p WHERE p.chat_id = w.chat_id AND p.status <> 'done')`,
-    [now],
+      WHERE w.status = 'pending'`,
   );
   const oldest = r.rows[0].oldest;
   return { pending: r.rows[0].pending, oldestAgeMs: oldest ? Math.max(0, now.getTime() - new Date(oldest).getTime()) : 0 };

@@ -162,30 +162,37 @@ export async function markSent(db: PoolClient, messageId: string, waMessageId: s
  */
 export async function markSendFailed(db: PoolClient, messageId: string, error: string, now: Date = new Date()): Promise<'retry' | 'failed'> {
   const lastError = error.slice(0, 500);
-  const cur = await db.query<{ attempts: number }>(
-    'SELECT attempts FROM outbox WHERE message_id = $1',
+  // Lock the outbox row first and only act on a send still in flight ('sending' or 'pending'). A sent or
+  // cancelled message must never move back to 'pending', and a missing row changes nothing (plan 4.10, 8.2).
+  const cur = await db.query<{ attempts: number; status: string }>(
+    'SELECT attempts, status FROM outbox WHERE message_id = $1 FOR UPDATE',
     [messageId],
   );
-  const attempts = (cur.rows[0]?.attempts ?? MAX_SEND_ATTEMPTS - 1) + 1;
+  const row = cur.rows[0];
+  if (!row || (row.status !== 'sending' && row.status !== 'pending')) return 'failed';
+
+  const attempts = row.attempts + 1;
   const failed = attempts >= MAX_SEND_ATTEMPTS;
 
   if (failed) {
+    // The WHERE repeats the status guard so nothing outside the locked row's state can slip through.
     await db.query(
       `UPDATE outbox
           SET attempts = $2, status = 'failed', guard_result = jsonb_build_object('lastError', $3::text)
-        WHERE message_id = $1`,
+        WHERE message_id = $1 AND status IN ('sending', 'pending')`,
       [messageId, attempts, lastError],
     );
   } else {
     // Retry after 5 s * 2^(attempts-1).
     const backoffSec = 5 * 2 ** (attempts - 1);
-    await db.query(
+    const retried = await db.query(
       `UPDATE outbox
           SET attempts = $2, status = 'pending', guard_result = jsonb_build_object('lastError', $3::text),
               not_before = $4::timestamptz + make_interval(secs => $5)
-        WHERE message_id = $1`,
+        WHERE message_id = $1 AND status IN ('sending', 'pending')`,
       [messageId, attempts, lastError, now, backoffSec],
     );
+    if (retried.rowCount === 0) return 'failed';
     return 'retry';
   }
 
