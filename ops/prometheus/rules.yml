@@ -1,0 +1,88 @@
+# Prometheus alert rules (plan 13 alert routing, r20 7.4).
+# With a 15 s scrape, `for: 45s` sees three bad scrapes and fires at 45 s; Alertmanager group_wait 10 s
+# puts the first page out at ~55 s, inside the 60-second promise.
+# Every expr below is kept on ONE line so routing can be checked mechanically (ops/check.mjs).
+# Metric names are all listed in ops/metrics.md. No chat or phone id labels anywhere.
+groups:
+  - name: mr-agent-session
+    rules:
+      # One agent's problem: goes to that agent (push) and the morning work list, never a page.
+      - alert: AgentWhatsAppDisconnected
+        expr: mr_session_connected == 0
+        for: 45s
+        labels: { severity: agent, route: agent }
+        annotations:
+          summary: "An agent's WhatsApp session is not connected"
+
+      - alert: AgentSessionSilent
+        expr: mr_session_last_inbound_age_seconds > 1800
+        for: 45s
+        labels: { severity: agent, route: agent }
+        annotations:
+          summary: "A session is connected but suspected deaf (silent over 30 minutes)"
+
+      - alert: AgentSessionNeedsRelink
+        expr: increase(mr_session_disconnect_total{reason="loggedOut"}[5m]) > 0
+        for: 0m
+        labels: { severity: agent, route: agent }
+        annotations:
+          summary: "A session was logged out and needs re-link"
+
+      - alert: AgentSessionReconnectStorm
+        expr: increase(mr_session_disconnect_total[10m]) > 3 and avg(mr_session_connected) >= 0.9
+        for: 1m
+        labels: { severity: agent, route: agent }
+        annotations:
+          summary: "One session reconnects too often"
+
+      # Recorded for the 10% rule; not routed anywhere.
+      - record: mr_agent_sessions_down_ratio
+        expr: 1 - avg(mr_session_connected)
+
+  - name: mr-agent-system
+    rules:
+      # System-wide: these wake a person on our side.
+      - alert: SystemSessionsDown
+        expr: 1 - avg(mr_session_connected) > 0.1
+        for: 45s
+        labels: { severity: page, route: system }
+        annotations:
+          summary: "More than 10% of sessions are down"
+
+      - alert: SystemPipelineStalled
+        expr: max(mr_inbox_oldest_age_seconds) > 300
+        for: 45s
+        labels: { severity: page, route: system }
+        annotations:
+          summary: "Oldest unprocessed message is older than 5 minutes"
+
+      - alert: SystemDataErrors
+        expr: increase(mr_db_errors_total[5m]) > 0
+        for: 0m
+        labels: { severity: page, route: system }
+        annotations:
+          summary: "Data errors (database write failures)"
+
+      - alert: SystemRestrictionSurge
+        expr: increase(mr_wa_restriction_total[10m]) > 0
+        for: 0m
+        labels: { severity: page, route: system }
+        annotations:
+          summary: "Surge of WhatsApp restrictions or time-locks"
+
+      - alert: SystemBanSurge
+        expr: increase(mr_wa_ban_total[10m]) > 0
+        for: 0m
+        labels: { severity: page, route: system }
+        annotations:
+          summary: "Surge of WhatsApp bans"
+
+  - name: mr-agent-pipeline-warning
+    rules:
+      # Warning only: the 5-second oldest-row promise is drifting. Morning list, never a page.
+      - alert: InboxOldestRowWarning
+        expr: mr_inbox_oldest_age_seconds > 5
+        for: 45s
+        labels: { severity: warning, route: morning }
+        annotations:
+          summary: "Oldest unprocessed message is older than 5 seconds"
