@@ -1,0 +1,25 @@
+{
+  "name": "@mr-agent/wa-supervisor",
+  "private": true,
+  "type": "module",
+  "description": "Session registry, leases, starting and stopping session hosts, re-link queue, internal health API.",
+  "scripts": {
+    "start": "tsx src/main.ts",
+    "test": "vitest run",
+    "typecheck": "tsc -p ."
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@mr-agent/core": "workspace:*",
+    "@mr-agent/db": "workspace:*",
+    "@mr-agent/shared": "workspace:*",
+    "pg": "^8.23.1",
+    "redis": "^6.4.0"
+  },
+  "devDependencies": {
+    "@types/pg": "^8.23.1",
+    "tsx": "^4.23.15"
+  }
+}

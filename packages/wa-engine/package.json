@@ -1,0 +1,29 @@
+{
+  "name": "@mr-agent/wa-engine",
+  "private": true,
+  "type": "module",
+  "description": "WhatsApp Web engines behind ChannelAdapter: BaileysEngine (real) and FakeEngine (tests), plus the encrypted login store.",
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc -p ."
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@aws-sdk/client-kms": "^3.1179.0",
+    "@aws-sdk/client-s3": "^3.1176.0",
+    "@hapi/boom": "^10.0.1",
+    "@mr-agent/core": "workspace:*",
+    "@mr-agent/db": "workspace:*",
+    "@mr-agent/shared": "workspace:*",
+    "baileys": "7.0.0-rc14",
+    "https-proxy-agent": "^9.1.0",
+    "pg": "^8.23.1",
+    "pino": "^10.4.0",
+    "redis": "^6.4.0"
+  },
+  "devDependencies": {
+    "@types/pg": "^8.23.1"
+  }
+}
