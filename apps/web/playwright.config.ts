@@ -6,6 +6,11 @@
 // baseURL is http://localhost:3100; the mock listens on 127.0.0.1, which localhost resolves to as well.
 // One worker only: every test shares the mock's global state, reset with POST /__mock/reset beforeEach.
 import { defineConfig, devices } from '@playwright/test';
+import { fileURLToPath } from 'node:url';
+
+// apps/web is an ES module package (package.json "type": "module"), so __dirname does not exist here:
+// derive the app directory from import.meta.url instead (absolute, so webServer.cwd is unambiguous).
+const HERE = fileURLToPath(new URL('.', import.meta.url));
 
 const MOCK_PORT = 4001;
 const WEB_PORT = 3100;
@@ -36,7 +41,7 @@ export default defineConfig({
     {
       // Mock API + Socket.IO live updates. The direct-run block reads MOCK_PORT and MOCK_SEND_DELAY_MS.
       command: 'node node_modules/tsx/dist/cli.mjs mock/server.ts',
-      cwd: __dirname,
+      cwd: HERE,
       url: `http://127.0.0.1:${MOCK_PORT}/v1/health`,
       env: {
         MOCK_PORT: String(MOCK_PORT),
@@ -48,7 +53,7 @@ export default defineConfig({
     {
       // Next dev server. A fresh dev build per run; the env is baked in at start.
       command: `node node_modules/next/dist/bin/next dev -p ${WEB_PORT}`,
-      cwd: __dirname,
+      cwd: HERE,
       url: `http://localhost:${WEB_PORT}/sign-in`,
       env: {
         NEXT_PUBLIC_API_URL: `http://127.0.0.1:${MOCK_PORT}`,
