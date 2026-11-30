@@ -1,39 +1,24 @@
-# S5 Web screens: notes (UNFINISHED, stopped at the usage limit, 2026-11-29)
+# S5 Web screens: notes (2026-11-30)
+Branch `claude/zealous-gates-0c312b`.
+**Done:** sign-in, connect + privacy picker, inbox, chat, autopilot activity, settings + kill switch, health, admin placeholder, PWA + web push, live updates with catch-up, offline queue, mock API + Socket.IO (`apps/web/mock`).
+**Tests:** 199/199 (vitest, 10 files) + type check pass; Playwright 13/13 against the mock; `next build` passes.
+**Run** (in `apps/web`, after `pnpm install`): `pnpm mock` and `pnpm dev:mock` (two terminals). Real API: `pnpm dev`, or set `NEXT_PUBLIC_API_URL`; push needs `NEXT_PUBLIC_VAPID_PUBLIC_KEY`.
+**Tests:** from repo root `node scripts/check.mjs --tsc=apps/web --config=apps/web/vitest.config.ts apps/web/test`; from `apps/web`, `pnpm e2e`.
 
-Branch: `claude/zealous-gates-0c312b`. Status: about 30% done. No screens exist yet.
+**Not done / open**
+- Never run against the real API (S2). Passkey, web push and PWA install not tried on a real device.
+- QR is shown as raw text, not a picture. Admin is a placeholder.
+- Worker-written code was checked by tests; the lead did not review most of it line by line.
+- Running Next rewrites `tsconfig.json` and `next-env.d.ts`; those edits were not committed.
+- `pnpm-lock.yaml` left uncommitted (master regenerates). New dev deps: jsdom, testing-library.
+- Kit: the scope gate misreads `[id]` folders and flags allowed files.
 
-## Built (by the lead)
-- `apps/web/package.json`, `tsconfig.json`, `next.config.mjs` (Next 15.5.29, React 19.1, socket.io-client 4.8.1, Playwright 1.62.0, which matches the Chromium already installed, revision 1234).
-- `src/lib/api.ts`: typed REST client built only from `ROUTES` plus `EXTRA_ROUTES`. Refreshes once after a 401. The base URL is the only switch.
-- `src/lib/extras.ts`: shapes missing from the contract (see Contract requests).
-- `src/lib/client.ts`: browser singletons. `NEXT_PUBLIC_API_URL` picks mock or real API, so switching needs no code change.
-- `src/lib/hooks.ts`: useSignedIn, useLiveEvents, useLiveStatus, useLoad, useNow.
-- `mock/data.ts`: realistic seed data (8 chats including Arabic, a 250-member group, drafts, autopilot rows, a held draft).
-- Specs (tests written first): `test/mock-server.test.ts` (about 50 cases), `test/format-queue.test.ts`, `test/live.test.ts`.
-
-## Worker jobs started at the cut-off (may have merged on their own; check `git log`)
-- A: `mock/server.ts` against `test/mock-server.test.ts`. Brief is in the lead's scratchpad (`taskA.md`).
-- B: `src/lib/format.ts` and `src/lib/offline-queue.ts` against `test/format-queue.test.ts`.
-
-## Left to do
-1. `src/lib/live.ts` (worker; spec `test/live.test.ts`). It must export `createLive` and type `Live` with subscribe, onStatus, connected, lastSeq, track, receive and close. Catch-up seq is stored under `mr-agent.live.seq`.
-2. `src/app/layout.tsx`, globals.css (black and white, system font, `dir="auto"`), `public/sw.js` + manifest, web push subscribe button (VAPID key from `NEXT_PUBLIC_VAPID_PUBLIC_KEY`).
-3. Screens (two worker jobs, check = `node scripts/check.mjs --tsc=apps/web`, because workers must not start Next): sign-in, connect + privacy picker, settings, health, admin placeholder; inbox, chat (draft Approve / Edit / Discard, "sending in N s" + cancel, mode switch, large-group confirmation), autopilot activity (delete for everyone).
-4. Playwright e2e against the mock, run by the lead from this worktree (Next breaks on cross-drive junctions).
-5. Fill in test results here.
-
-## Test results
-None run yet: the worker jobs were still going at the cut-off.
-
-## Contract requests (for the master)
-1. `POST /v1/auth/login` response: `{ methods: ('code'|'passkey')[], passkeyOptions? }`. `verify` body is a code or a passkey assertion (see `LoginResult` and `VerifyBody` in `apps/web/src/lib/extras.ts`).
-2. `GET /v1/me` shape: `Me`.
-3. `POST /v1/sessions` should return `pairingCode` / `qr` as well as `sessionId`; the screen cannot show a code otherwise. QR rotation needs an event or polling route.
-4. Privacy picker: `privateChatJids` / `aiOffChatJids` but `ChatSummary` has no jid. Either accept chat ids, or add `jid` to ChatSummary. The mock accepts chat ids for now.
-5. Settings routes: `GET/PATCH /v1/settings` with `Settings` (default mode, night replies, typing, pause minutes, disclosure line).
-6. Cancel a queued send: `POST /v1/messages/:id/cancel` (409 `too_late` once sent; a draft goes back to pending).
-7. Error codes: `large_group_confirm_required` (409), `kill_switch` (423), `too_late` (409), `not_pending` (409).
-8. Catch-up: missed envelopes come back as normal `ui` events (not an ack). Please confirm.
-9. Autopilot activity: held drafts appear as rows with `status: 'held'`.
-
-The root `pnpm-lock.yaml` is changed locally and deliberately not committed (the master regenerates it).
+**Contract requests** (shapes in `apps/web/src/lib/extras.ts`; the mock serves them)
+1. Login response and verify body (code or passkey); `GET /v1/me` shape.
+2. `POST /v1/sessions` also returns `pairingCode` / `qr`; a way to refresh a rotating QR.
+3. Privacy picker: accept chat ids, or add `jid` to `ChatSummary`.
+4. `GET/PATCH /v1/settings`.
+5. `POST /v1/messages/:id/cancel` for queued sends (a cancelled draft goes back to pending).
+6. Error codes: `large_group_confirm_required` 409, `kill_switch` 423, `too_late` 409, `not_pending` 409.
+7. Catch-up replays as normal `ui` events; held drafts appear in autopilot activity with `status: 'held'`.
+8. `Api.with()` was added to the web client for tests (web-only, no API change).
