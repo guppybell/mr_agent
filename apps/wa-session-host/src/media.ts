@@ -29,6 +29,8 @@ export interface MediaStore {
   put(key: string, body: Buffer, mimetype: string | null): Promise<void>;
   get(key: string): Promise<Buffer>;
   delete(key: string): Promise<void>;
+  /** Closes an injected client (tests); the default client is left to the process. */
+  close?(): void;
 }
 
 const DEFAULT_ENDPOINT = 'http://localhost:9000';
@@ -80,6 +82,7 @@ export function createMediaStore(opts: MediaS3Options = {}): MediaStore {
     async delete(key) {
       await client.send(new DeleteObjectCommand({ Bucket: bucket, Key: withPrefix(key) }));
     },
+    close() { if (opts.client) client.destroy(); },
   };
 }
 
