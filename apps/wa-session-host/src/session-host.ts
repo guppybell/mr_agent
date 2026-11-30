@@ -101,18 +101,51 @@ const HOLD_RETRY_DELAYS_MS = [100, 500, 2000];
  *     quarantine with bounded retries, then dropped with its wa id as the only log line.
  * Every other event type (connection, history_progress, groups, ...) goes to handler unchanged; history
  * messages are 'message' events with source 'history', so they take the same gate.
+ *
+ * Never miss (8.2): the chain also keeps a count of queued/running events; idle() resolves only when it
+ * is zero, so a graceful stop can wait for a message that is still inside the gate.
  */
-export function gatedEngine(engine: InboundEngine, gate: PrivacyGate, retryDelaysMs: number[] = HOLD_RETRY_DELAYS_MS): InboundEngine {
+export function gatedEngine(engine: InboundEngine, gate: PrivacyGate, retryDelaysMs: number[] = HOLD_RETRY_DELAYS_MS): InboundEngine & { idle(): Promise<void> } {
+  // idle() is wired up by the first on(): it waits for the chain of that subscription.
+  const thisState: { idle: () => Promise<void> } = { idle: async () => {} };
   return {
     channel: engine.channel,
     downloadMedia: raw => engine.downloadMedia(raw),
     deleteForEveryone: (chatJid, waMessageId) => engine.deleteForEveryone(chatJid, waMessageId),
     fetchGroups: () => engine.fetchGroups(),
+    idle: () => thisState.idle(),
     on(handler: (e: EngineEvent) => void): () => void {
       // One chain for every event: each waits for the previous one's answer, then the next starts.
       let chain: Promise<void> = Promise.resolve();
+      // Events queued or inside the gate (gate.done / quarantine hold): idle() waits while this is above
+      // zero (8.2 never miss: nothing is drained while one is in flight).
+      let inFlight = 0;
+      // A host may in() again after stop(): an event queued after the first one waits for the whole
+      // session's earlier events (see allIdle), so idle() of the newest subscription covers every one.
+      let allIdle: Promise<void> = Promise.resolve();
+      let lastChain: Promise<void> = Promise.resolve();
+      // Upper bound for one wait slice, so a lost wake-up cannot hang a stop (a handler may await idle).
+      const MAX_SLICE_MS = 1000;
+      // Counts one event that is queued or inside the gate (inFlight) and hands it to the chain in order.
+      const settle = (): void => {
+        // The chain counts the event's question only (gate.done, quarantine hold): a drain never waits on
+        // itself, the stores it frees are awaited by Inbound's #pending loop (8.2 never miss).
+        inFlight--;
+      };
+      /** Resolves only when no event is queued or inside the gate (8.2 never miss). */
+      const waitIdle = async (): Promise<void> => {
+        // Wait for the newest chain, then for every earlier one: an event that queued behind this drain's
+        // chain is awaited next. The timer slice keeps a handler that awaits idle (a stop inside an event)
+        // from deadlocking and only bounds the wait if a wake-up were lost.
+        while (inFlight > 0) await Promise.race([lastChain, new Promise<void>(r => setTimeout(r, MAX_SLICE_MS))]);
+        await allIdle;
+      };
+      thisState.idle = waitIdle;
       return engine.on((e: EngineEvent) => {
-        chain = chain.then(async () => {
+        inFlight++;
+        // The first event of a new chain drains what is still in flight elsewhere; later ones queue on it.
+        const prev = chain;
+        chain = allIdle.then(() => prev).then(async () => {
           if (e.type !== 'message') { handler(e); return; }
           const done = await gate.done().catch(() => false);
           // Anything but an explicit true never reaches the inbox (fail closed).
@@ -124,12 +157,44 @@ export function gatedEngine(engine: InboundEngine, gate: PrivacyGate, retryDelay
           }
           // Ids only: message text and phone numbers never reach a log line.
           console.warn('session-host: quarantine write failed, message held nowhere', e.message.waId, last instanceof Error ? last.name : 'error');
-        }).catch(() => {});
+        }).then(() => settle(), () => settle());
+        allIdle = chain.then(() => {}, () => {});
+        lastChain = chain;
         // The chain is never rejected; a chain that fails anyway must not surface as an unhandled rejection.
         void chain.catch(() => {});
       });
     },
   };
+}
+
+/** The last chain of the session's gated engine, even after a restart left the Inbound on an older one. */
+export interface IdleGate {
+  /** The engine Inbound subscribes to; a new gated engine per state() of the host. */
+  current(): InboundEngine;
+  /** Resolves when the current chain and every older one is empty (8.2 never miss). */
+  idle(): Promise<void>;
+}
+
+/** Remembers the session's current gated engine (and the older ones the IdleGate keeps for idle()). */
+type EngineSlot = IdleGate & InboundEngine & { set(next: InboundEngine & { idle?(): Promise<void> }): void };
+
+/** Wraps one InboundEngine and remembers every chain it had (see gatedEngine idle). */
+export function idleGate(initial: InboundEngine & { idle?(): Promise<void> }): IdleGate & InboundEngine {
+  const seen: (InboundEngine & { idle?(): Promise<void> })[] = [initial];
+  let cur: InboundEngine & { idle?(): Promise<void> } = initial;
+  return {
+    channel: initial.channel,
+    downloadMedia: raw => cur.downloadMedia(raw),
+    deleteForEveryone: (chatJid, waMessageId) => cur.deleteForEveryone(chatJid, waMessageId),
+    fetchGroups: () => cur.fetchGroups(),
+    // The subscription of Inbound is this engine's; after set() the next start() uses the new chain.
+    on: handler => cur.on(handler),
+    current: () => cur,
+    set(next: InboundEngine & { idle?(): Promise<void> }): void { seen.push(next); cur = next; },
+    async idle(): Promise<void> {
+      for (const e of seen) await e.idle?.();
+    },
+  } as EngineSlot;
 }
 
 export class SessionHost {
@@ -147,6 +212,10 @@ export class SessionHost {
   #release: Promise<ReleaseResult> | null = null;
   #stopping = false;
   #busy = new Set<string>();
+  /** The socket subscription (made on first start), so stop() detaches before draining. */
+  #unsub: Promise<() => void> | null = null;
+  /** The last quiet point: every engine chain created before it is settled when it resolves. */
+  #quiet: Promise<unknown> | null = null;
 
   constructor(o: SessionHostOptions) {
     this.o = o;
@@ -160,10 +229,12 @@ export class SessionHost {
       pool: o.pool, accountId: o.accountId, sessionId: o.sessionId, redis: o.redis, keys: o.keys,
       pipeline: o.pipeline, sleep, cachePrefix: o.cachePrefix,
       // Inbound subscribes to the GATED engine: every message is read against privacy_done before the
-      // inbox sees it and is held in quarantine otherwise (4.5).
-      engine: gatedEngine({
+      // inbox sees it and is held in quarantine otherwise (4.5). The subscription is made on first
+      // start() (#rootHook), never from this constructor: a stop() that runs before start() must not
+      // leave a stale subscription behind (start() after stop() subscribes again).
+      engine: idleGate(gatedEngine({
         channel: o.engine.channel,
-        on: h => o.engine.on(h),
+        on: h => this.#rootHook(h),
         downloadMedia: raw => o.engine.downloadMedia(raw),
         deleteForEveryone: (chatJid, waMessageId) => o.engine.deleteForEveryone(chatJid, waMessageId),
         fetchGroups: () => o.engine.fetchGroups(),
@@ -171,11 +242,13 @@ export class SessionHost {
         done: () => SessionQueries.privacyDone(o),
         hold: m => tenant(db => this.quarantine.storeLive(db, { accountId: o.accountId, sessionId: o.sessionId }, [m]))
           .then(() => undefined),
-      }, o.retryDelaysMs ?? HOLD_RETRY_DELAYS_MS),
+      }, o.retryDelaysMs ?? HOLD_RETRY_DELAYS_MS)),
       retryDelaysMs: o.retryDelaysMs,
       // Inbound owns the engine subscription for every event; messages it stores itself, the rest here.
       onEngineEvent: e => { void this.#onControl(e).catch(() => {}); },
     });
+    // Never miss (8.2): the gate chain is drained before the pools/lease go (see #drain).
+    this.#gated = this.inbound.opts.engine as EngineSlot;
     this.policy = new ConnectionPolicy({
       pool: o.pool, accountId: o.accountId, sessionId: o.sessionId, engine: o.engine, pipeline: o.pipeline,
       wipe: o.wipe ?? (async () => {}), now, rand: o.rand,
@@ -200,6 +273,39 @@ export class SessionHost {
 
   #tenant: <T>(fn: (db: PoolClient) => Promise<T>) => Promise<T>;
   #sleepFn: (ms: number) => Promise<void>;
+  /** The gated engine Inbound subscribes to; idle() waits for its chain (8.2 never miss). */
+  #gated: IdleGate & InboundEngine;
+
+  /** Waits until no engine event is queued in the gate chain and no message store is pending. */
+  async #drain(): Promise<void> {
+    // The session's chains (the IdleGate keeps the older ones a restart orphaned) plus the store queue;
+    // repeated, because a gated message enters #pending after idle resolves (8.2 never miss).
+    await this.inbound.drainMessages().catch(() => {});
+    await this.#gated.idle().catch(() => {});
+    await this.inbound.drainMessages().catch(() => {});
+  }
+
+  /**
+   * Subscribes to the engine under Lease.run: no onLost drain (4.3, loss closes the socket at once) can run
+   * while an engine event chain is in flight for this host, so every message is filed or held first. The
+   * subscription is made on first start(), then on every start() after a stop().
+   */
+  #rootHook(h: (e: EngineEvent) => void): () => void {
+    if (!this.#unsub) {
+      // Subscribe now, then open the quiet point and unblock start() in the background: the quiet point
+      // waits for every chain an earlier state() orphaned (under Lease.run, so no onLost drains meanwhile).
+      const unsub = this.o.engine.on(h);
+      // An older quiet point is still open (a start/stop raced one): wait for it before draining again.
+      const prev = this.#quiet ?? Promise.resolve();
+      // The quiet point is the drain itself (8.2 never miss: after it, no older chain still holds an event).
+      const quiet: Promise<void> = prev.then(async () => {
+        await Lease.run(this.lease, async () => { await this.#drain(); });
+      });
+      this.#quiet = quiet.then(() => {}, () => {});
+      this.#unsub = quiet.then(() => unsub);
+    }
+    return () => { void this.#unsub?.then(u => u()); };
+  }
 
   /** Holds one message in quarantine (its own tenant transaction). Shared by onMessage and the engine gate. */
   #hold(m: NormalizedMessage): Promise<void> {
@@ -227,13 +333,16 @@ export class SessionHost {
     return true;
   }
 
-  /** Stops the socket, every timer, and gives the lease back; never throws. */
+  /** Stops the socket, drains every in-flight event, stops every timer and gives the lease back; never throws. */
   async stop(): Promise<void> {
     this.#stopping = true;
     for (const t of this.#timers) clearInterval(t);
     this.#timers = [];
+    // Never miss (8.2): stop the engine/timers first so no new event arrives, unsubscribe, then drain the
+    // gate chain AND the pending stores before the lease goes (a release stops the host from reading them).
     await this.#stopSocket();
     await this.inbound.stop().catch(() => {});
+    await this.#drain();
     if (this.#state === 'running') this.#state = 'stopped';
     await this.lease.release();
   }
@@ -250,6 +359,9 @@ export class SessionHost {
     const run = this.quarantine.release(this.#tenant, { accountId: this.o.accountId, sessionId: this.o.sessionId }, privateJids, aiOffJids)
       .finally(() => { this.#release = null; });
     this.#release = run;
+    // Never miss (8.2): the release holds the tenant rows a live store may wait on, so the messages
+    // already in flight in the gate are filed first; then none stay behind a release that has returned.
+    await this.#drain();
     const result = await run;
     // The gate's cached private list changed: nothing stale may answer for it.
     await this.inbound.invalidatePrivateList().catch(() => {});
@@ -283,6 +395,7 @@ export class SessionHost {
   async rebuild(_reason?: 'silent' | 'stuck_connecting' | 'daily'): Promise<void> {
     const state: SessionState = this.#state;
     if (!this.lease.held || state !== 'running') return;
+    // Never miss (8.2): the events of the old socket are stored before the new socket replays history.
     await this.#stopSocket();
     await this.#connect();
   }
@@ -309,10 +422,13 @@ export class SessionHost {
       // Unique per instance: two overlapped hosts of one session must never read as one owner (4.3).
       redis: this.o.redis, sessionId: this.o.sessionId, owner: `host-${this.o.sessionId}-${randomUUID()}`,
       // A lost lease stops the socket at once; the lease itself never connects or retries (4.3).
+      // Never miss (8.2): the events already in flight are drained first, then the socket is closed
+      // (run under Lease.run, so no engine event chain is open while this runs).
       onLost: () => {
         if (this.#state !== 'idle' && this.#state !== 'needs_relink') this.#state = 'lease_lost';
         // Judged now, not on a later promise: a new socket never opens without the lease (4.3).
-        this.#stopSocket();
+        void Lease.run(this.lease, async () => { await this.#drain(); await this.#stopSocket(); })
+          .catch(() => {});
       },
     });
   }
@@ -325,6 +441,9 @@ export class SessionHost {
     if (this.#stopping) return;
     if (!this.lease.held) return;
     this.inbound.start();
+    // Never miss (8.2): the quiet point is awaited before the socket replays offline messages, so no
+    // persona chain orphaned by an earlier state() is still being drained when new events arrive.
+    await this.#quiet;
     this.lease.start();
     this.#state = 'running';
     const rnd = this.o.rand ?? Math.random;
