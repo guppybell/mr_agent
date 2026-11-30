@@ -36,6 +36,9 @@ import {
   isJsonContentType,
   isLocalHost,
   jidSummary,
+  labelAssociationLine,
+  labelAssociationRecord,
+  labelEditRecord,
   messageRecord,
   pairingRecord,
   parseJsonBody,
@@ -538,5 +541,132 @@ describe('source scan of src/index.ts', () => {
     for (const line of importLines) {
       expect(line).not.toContain('bai' + 'leys');
     }
+  });
+});
+
+describe('labels: no jid leak in label records or logs', () => {
+  const PHONE = '971501234567';
+  const JID = `${PHONE}@s.whatsapp.net`;
+  const GROUP = '120363000000000001@g.us';
+  const LABEL_NAME = 'VIP 971501234567';
+  const MSG_ID = '3EB0A1B2C3D4E5F6';
+  const consoleCalls = () =>
+    (indexSource().match(/console\.(?:log|error|warn|info)\([^;]*?\);/g) ?? []).map((c) => c.replace(/\s+/g, ' '));
+
+  it('a label_edit record keeps the id, colour, flag and name length, never the name', () => {
+    const rec = labelEditRecord({ id: '12', name: LABEL_NAME, color: 3, deleted: false });
+    const json = JSON.stringify(rec);
+    expect(json).not.toContain(LABEL_NAME);
+    expect(json).not.toContain(PHONE);
+    expect(json).not.toContain('"name"');
+    expect(rec.id).toBe('12');
+    expect(rec.color).toBe(3);
+    expect(rec.deleted).toBe(false);
+    expect(rec.nameLen).toBe(LABEL_NAME.length);
+  });
+
+  it('a label_edit record is defensive about junk input', () => {
+    const rec = labelEditRecord({ id: 7, name: 42, color: Number.NaN, deleted: 'yes' });
+    expect(rec.id).toBeNull();
+    expect(rec.nameLen).toBeNull();
+    expect(rec.color).toBeNull();
+    expect(rec.deleted).toBe(false);
+    expect(rec.predefinedId).toBeNull();
+  });
+
+  it('a chat label_association record never holds the chat jid', () => {
+    const rec = labelAssociationRecord({
+      type: 'add',
+      association: { associationType: 'label_jid', chatId: JID, labelId: '12' },
+    });
+    const json = JSON.stringify(rec);
+    expect(json).not.toContain(PHONE);
+    expect(json).not.toContain(JID);
+    expect(json).not.toContain('chatId');
+    expect(rec.type).toBe('add');
+    expect(rec.associationType).toBe('label_jid');
+    expect(rec.labelId).toBe('12');
+    expect(rec.chat).toBe(redactJid(JID));
+    expect(rec.messageId).toBeNull();
+  });
+
+  it('a group label_association record hides the group jid too', () => {
+    const rec = labelAssociationRecord({
+      type: 'remove',
+      association: { associationType: 'label_jid', chatId: GROUP, labelId: '3' },
+    });
+    expect(JSON.stringify(rec)).not.toContain('120363000000000001');
+    expect(rec.chat).toBe(redactJid(GROUP));
+  });
+
+  it('a message label_association record keeps only a message id suffix', () => {
+    const rec = labelAssociationRecord({
+      type: 'add',
+      association: {
+        associationType: 'label_message',
+        chatId: JID,
+        messageId: MSG_ID,
+        labelId: '5',
+      },
+    });
+    const json = JSON.stringify(rec);
+    expect(json).not.toContain(PHONE);
+    expect(json).not.toContain(MSG_ID);
+    expect(rec.messageId).toBe(idSuffix(MSG_ID));
+  });
+
+  it('a label_association record is defensive about junk input', () => {
+    const rec = labelAssociationRecord({
+      association: { associationType: 1, chatId: PHONE, labelId: 9 },
+    });
+    expect(rec.type).toBeNull();
+    expect(rec.associationType).toBeNull();
+    expect(rec.labelId).toBeNull();
+    // A bare phone number has no server part: no summary at all, never the digits.
+    expect(rec.chat).toBeNull();
+    expect(JSON.stringify(rec)).not.toContain(PHONE);
+    expect(rec.messageId).toBeNull();
+    // A missing association object is treated as empty, never spread into the record.
+    expect(labelAssociationRecord({ type: 'add' })).toEqual({
+      type: 'add',
+      associationType: null,
+      labelId: null,
+      chat: null,
+      messageId: null,
+    });
+  });
+
+  it('the label_association console line has no jid, message id or association object', () => {
+    const line = labelAssociationLine({ type: 'add', association: { associationType: 'label_jid', labelId: '12' } });
+    expect(line).toContain('add');
+    expect(line).toContain('label_jid');
+    expect(line).toContain('12');
+    expect(line).not.toMatch(/chatId|messageId|undefined|\[object/);
+    expect(labelAssociationLine({})).not.toMatch(/undefined|\[object/);
+  });
+
+  it('index.ts goes through the guard helpers for label records and logs', () => {
+    const code = indexSource();
+    expect(code).toMatch(/record\('label_edit', labelEditRecord\(label\)\)/);
+    expect(code).toMatch(/record\('label_association', labelAssociationRecord\(event\)\)/);
+    expect(code).toMatch(/console\.log\(labelEditLine\(label\)\)/);
+    expect(code).toMatch(/console\.log\(labelAssociationLine\(event\)\)/);
+    // The record payload (second argument) is a guard helper result, never the raw association
+    // object or the label name.
+    const recordCalls = code.match(/record\([^;]*\)/g) ?? [];
+    expect(recordCalls.length).toBeGreaterThan(0);
+    for (const call of recordCalls) {
+      const payload = call.slice(call.indexOf(',') + 1).replace(/\s+/g, ' ');
+      expect(payload).not.toMatch(/(?<![A-Za-z])association(?!Record\()/);
+      expect(payload).not.toMatch(/label\.name/);
+      expect(payload).not.toMatch(/chatId|messageId/);
+    }
+    for (const call of consoleCalls()) {
+      expect(call).not.toMatch(/label\.name|chatId|messageId/);
+      expect(call).not.toMatch(/(?<![A-Za-z])association(?!Line\()/);
+    }
+    // Every record() payload is built by a guard helper or is plain ids/flags.
+    expect(code).not.toMatch(/record\('label_association', \{ type, association \}\)/);
+    expect(code).not.toMatch(/record\('label_edit', \{ id: label\.id, name: label\.name/);
   });
 });

@@ -48,6 +48,10 @@ import {
   errorReply,
   guardRequest,
   idSuffix,
+  labelAssociationLine,
+  labelAssociationRecord,
+  labelEditLine,
+  labelEditRecord,
   messageRecord,
   pairingRecord,
   parseJsonBody,
@@ -226,14 +230,17 @@ async function connect() {
       color: label.color,
       deleted: !!label.deleted,
     });
-    record('label_edit', { id: label.id, name: label.name, color: label.color, deleted: !!label.deleted });
-    console.log(`[label] ${label.deleted ? 'deleted' : 'edit'} ${label.id}`);
+    // Label names are owner content and can contain a phone number: record the length only.
+    record('label_edit', labelEditRecord(label));
+    console.log(labelEditLine(label));
   });
 
-  s.ev.on('labels.association', ({ association, type }) => {
+  s.ev.on('labels.association', (event) => {
     state.counts.labelEvents++;
-    record('label_association', { type, association });
-    console.log(`[label] ${type} ${association.labelId ?? ''} chats=${association.chatId ? 1 : 0}`);
+    // The association carries chatId (a jid = a phone number) and a message id: never write the
+    // whole object; the record keeps the types, the label id and a masked chat.
+    record('label_association', labelAssociationRecord(event));
+    console.log(labelAssociationLine(event));
   });
 }
 

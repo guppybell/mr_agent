@@ -296,3 +296,68 @@ export function messageRecord(m: {
 export function pairingRecord(phone: unknown): { phoneLen: number | null } {
   return { phoneLen: typeof phone === 'string' ? phone.length : null };
 }
+
+/**
+ * The `label_edit` record: a labels.edit event carries a `Label` ({ id, name, color, deleted });
+ * the name is owner content and a phone number can end up in it, so keep ids, flags and the
+ * name length only (r19 finding 2, same rule as messageRecord).
+ */
+export function labelEditRecord(label: {
+  id?: unknown;
+  name?: unknown;
+  color?: unknown;
+  deleted?: unknown;
+  predefinedId?: unknown;
+}): Record<string, unknown> {
+  return {
+    id: typeof label.id === 'string' ? label.id : null,
+    nameLen: len(label.name),
+    color: typeof label.color === 'number' && Number.isFinite(label.color) ? label.color : null,
+    deleted: label.deleted === true,
+    predefinedId: typeof label.predefinedId === 'string' ? label.predefinedId : null,
+  };
+}
+
+/**
+ * The `labels.edit` console line: the event, the label id and the name length only (the id is
+ * ours; the name is owner content and may hold a phone number).
+ */
+export function labelEditLine(label: { id?: unknown; name?: unknown; deleted?: unknown }): string {
+  const id = typeof label.id === 'string' ? label.id : '';
+  const action = label.deleted === true ? 'deleted' : 'edit';
+  return `[label] ${action} ${id} nameLen=${len(label.name) ?? 'null'}`;
+}
+
+/**
+ * The `label_association` record: the association holds `chatId` (a jid, i.e. a phone number for
+ * one-to-one chats) and, for message labels, a `messageId`. Keep the association type, the label
+ * id, and summaries/lengths only, never the raw association object.
+ */
+export function labelAssociationRecord(event: {
+  type?: unknown;
+  association?: { associationType?: unknown; chatId?: unknown; messageId?: unknown; labelId?: unknown };
+}): Record<string, unknown> {
+  const association = event.association ?? {};
+  return {
+    type: typeof event.type === 'string' ? event.type : null,
+    associationType: typeof association.associationType === 'string' ? association.associationType : null,
+    labelId: typeof association.labelId === 'string' ? association.labelId : null,
+    chat: redactJid(association.chatId),
+    messageId: idSuffix(association.messageId),
+  };
+}
+
+/**
+ * Prints a jid-free summary of a label association: the event type, the association type and the
+ * label id only (the chat jid and the message id at most as their presence).
+ */
+export function labelAssociationLine(event: {
+  type?: unknown;
+  association?: { associationType?: unknown; labelId?: unknown };
+}): string {
+  const association = event.association ?? {};
+  const kind = typeof event.type === 'string' ? event.type : '?';
+  const at = typeof association.associationType === 'string' ? association.associationType : '?';
+  const label = typeof association.labelId === 'string' ? association.labelId : '';
+  return `[label] ${kind} ${at} ${label}`;
+}
