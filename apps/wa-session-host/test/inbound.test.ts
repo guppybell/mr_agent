@@ -456,6 +456,93 @@ describe('never miss: failures are retried, order is kept, last failure is repor
     expect(got.rows.map(r => r.wa_message_id)).toEqual(['ORD-1', 'ORD-2', 'ORD-3']);
   });
 
+  it('reserves arrival order before the gate: a slow gate on the first message cannot let the next one overtake', async () => {
+    // A session of its own: the gate is slowed for it only, and its list starts empty (no private chats).
+    const s = await seedAccount(db, 'slowgate');
+    await PrivateChatList.invalidateIn(redis, s.sessionId, PREFIX);
+    /** The order the stores started in: nothing may start while the first message sits in its gate. */
+    const started: string[] = [];
+    const counting: PipelineFns = {
+      ...sqlPipeline,
+      async ingestMessage(c, accountId, i) {
+        started.push(i.waMessageId);
+        return await sqlPipeline.ingestMessage(c, accountId, i);
+      },
+    };
+    const inbound = new Inbound({
+      pool: db.app, accountId: s.accountId, sessionId: s.sessionId, redis, keys, pipeline: counting, engine,
+      media: store, cachePrefix: PREFIX, mediaGapMs: 0, retryDelaysMs: [], sleep: async () => {},
+    });
+    // The privacy gate is the private list's read (one per message): the first call waits on `held`.
+    const list = inbound.privateList;
+    const realIsPrivate = list.isPrivate.bind(list);
+    let release: () => void = () => {};
+    const held = new Promise<void>(r => { release = r; });
+    let gates = 0;
+    list.isPrivate = async (c, jid, alt) => {
+      gates++;
+      if (gates === 1) await held;
+      return await realIsPrivate(c, jid, alt);
+    };
+    const stx = <T>(fn: (c: import('pg').PoolClient) => Promise<T>) => withTenant(db.app, s.accountId, fn);
+    const CHAT = '971552223344@s.whatsapp.net';
+    await stx(c => c.query(
+      "INSERT INTO chats (account_id, session_id, jid, kind, next_seq) VALUES ($1, $2, $3, 'dm', 100) ON CONFLICT DO NOTHING",
+      [s.accountId, s.sessionId, CHAT]));
+    // Delivered the way the engine does it: not awaited, back to back.
+    const p1 = inbound.handleMessage(engine.receive({ waId: 'GATE-1', chatJid: CHAT, senderJid: CHAT, text: 'first', tsSec: ts(-2) }), { source: 'live' });
+    const p2 = inbound.handleMessage(engine.receive({ waId: 'GATE-2', chatJid: CHAT, senderJid: CHAT, text: 'second', tsSec: ts(-1) }), { source: 'live' });
+    try {
+      // The first message is held in its gate; the second has not gated nor stored yet.
+      await new Promise(r => setTimeout(r, 50));
+      expect(gates).toBe(1);
+      expect(started).toEqual([]);
+    } finally {
+      // Always let the held gate finish, or it would hold a pooled connection for the next test.
+      release();
+    }
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect([r1.status, r2.status]).toEqual(['inserted', 'inserted']);
+    // The later arrival did not overtake the earlier one: seq 100 then 101, stored in that order.
+    expect(r1.seq).toBe(100);
+    expect(r2.seq).toBe(101);
+    expect(started).toEqual(['GATE-1', 'GATE-2']);
+    const rows = await stx(c => c.query<{ wa_message_id: string }>(
+      "SELECT wa_message_id FROM messages WHERE wa_message_id IN ('GATE-1', 'GATE-2') ORDER BY seq"));
+    expect(rows.rows.map(x => x.wa_message_id)).toEqual(['GATE-1', 'GATE-2']);
+
+    // The same person's LID and phone id are one queue (plan 4.7): a slow gate on the message that
+    // arrived first under the LID holds the phone-id message that arrives after it.
+    const LCHAT = '971553334455@s.whatsapp.net';
+    const LID2 = '888000222@lid';
+    await stx(c => c.query(
+      "INSERT INTO chats (account_id, session_id, jid, kind) VALUES ($1, $2, $3, 'dm') ON CONFLICT DO NOTHING",
+      [s.accountId, s.sessionId, LCHAT]));
+    let releaseLid: () => void = () => {};
+    const heldLid = new Promise<void>(r => { releaseLid = r; });
+    let lidGates = 0;
+    list.isPrivate = async (c, jid, alt) => {
+      lidGates++;
+      if (lidGates === 1) await heldLid;
+      return await realIsPrivate(c, jid, alt);
+    };
+    started.length = 0;
+    const q1 = inbound.handleMessage(engine.receive({ waId: 'GATE-LID', chatJid: LCHAT, senderJid: LCHAT, senderAltJid: LID2, text: 'lid first', tsSec: ts(-2) }), { source: 'live' });
+    const q2 = inbound.handleMessage(engine.receive({ waId: 'GATE-PN', chatJid: LID2, senderJid: LID2, senderAltJid: LCHAT, text: 'phone second', tsSec: ts(-1) }), { source: 'live' });
+    try {
+      await new Promise(r => setTimeout(r, 50));
+      expect(lidGates).toBe(1);
+      expect(started).toEqual([]);
+    } finally {
+      releaseLid();
+    }
+    const [l1, l2] = await Promise.all([q1, q2]);
+    expect([l1.status, l2.status]).toEqual(['inserted', 'inserted']);
+    expect(l1.seq).not.toBeNull();
+    expect(l2.seq).toBe(l1.seq! + 1);
+    expect(started).toEqual(['GATE-LID', 'GATE-PN']);
+  });
+
   it('reports a message that fails every attempt through onFailed, logs ids only, and stores nothing', async () => {
     const failures: import('../src/inbound').InboundFailure[] = [];
     let attempts = 0;
