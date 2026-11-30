@@ -195,6 +195,22 @@ function ChatScreen({ id }: { id: string }) {
   const [deleting, setDeleting] = useState<string | null>(null);
   const [modeConfirm, setModeConfirm] = useState(false);   // 409 large_group_confirm_required
   const alive = useRef(true);
+  /** Every draft the API has ever returned for this chat (the list after each fetch merges into it). */
+  const [knownDrafts, setKnownDrafts] = useState<DraftView[]>([]);
+  /** Draft ids the agent has acted on: once acted on, a stale copy from the cache is not "pending". */
+  const actedDrafts = useRef(new Set<string>());
+  /**
+   * The refresh count when an action started, per draft. A list read that started before the action
+   * is from before it, so its copy of the draft is not trusted; the later refresh carries the verdict.
+   */
+  const fetchSeq = useRef(0);
+  const actedAt = useRef(new Map<string, number>());
+
+  /** Records that the agent acted on a draft now (called before the action starts). */
+  const markActed = (draft: DraftView): void => {
+    actedDrafts.current.add(draft.id);
+    actedAt.current.set(draft.id, fetchSeq.current + 1);
+  };
 
   useEffect(() => {
     alive.current = true;
@@ -233,21 +249,24 @@ function ChatScreen({ id }: { id: string }) {
     setOlder(page.next);
   }, [id]);
 
-  /** Every draft the API has ever returned for this chat (the list after each fetch merges into it). */
-  const [knownDrafts, setKnownDrafts] = useState<DraftView[]>([]);
-  /** Draft ids the agent has acted on: once acted on, a stale copy from the cache is not "pending". */
-  const actedDrafts = useRef(new Set<string>());
-
+  /**
+   * Every draft the API has ever returned for this chat (the list after each fetch merges into it).
+   * A read that started before the latest action on a draft (approve, discard) is older than that
+   * action, so its copy of the draft is not trusted; the refresh after the action carries the verdict.
+   */
   const loadDrafts = useCallback(async (): Promise<void> => {
+    const seq = fetchSeq.current;
     const list = await getApi().drafts(id);
     if (!alive.current) return;
-    setDrafts(list);
-    setKnownDrafts(prev => mergeDrafts(prev, list));
-    writeArray(draftsKey(id), list);
+    const fresh = list.filter(d => (actedAt.current.get(d.id) ?? 0) <= seq);
+    setDrafts(fresh);
+    setKnownDrafts(prev => mergeDrafts(prev, fresh));
+    writeArray(draftsKey(id), fresh);
   }, [id]);
 
   /** Fetches the chat summary, the newest page and the drafts. Returns the first failure, if any. */
   const refresh = useCallback(async (): Promise<unknown> => {
+    fetchSeq.current += 1;
     const results = await Promise.allSettled([loadChat(), loadNewest(), loadDrafts()]);
     if (!alive.current) return null;
     const chatResult = results[0];
@@ -352,7 +371,7 @@ function ChatScreen({ id }: { id: string }) {
   };
 
   const approveDraft = (draft: DraftView, edited?: string): void => {
-    actedDrafts.current.add(draft.id);
+    markActed(draft);
     void run(async () => {
       try {
         await getApi().draftSend(draft.id, edited === undefined ? {} : { text: edited });
@@ -364,11 +383,11 @@ function ChatScreen({ id }: { id: string }) {
       setOffline(false);
       say(null);
       await refresh();
-    });
+    }).finally(() => setBusy(false));
   };
 
   const discardDraft = (draft: DraftView): void => {
-    actedDrafts.current.add(draft.id);
+    markActed(draft);
     void run(async () => {
       try {
         await getApi().draftDiscard(draft.id);
@@ -380,7 +399,7 @@ function ChatScreen({ id }: { id: string }) {
       setOffline(false);
       say(null);
       await refresh();
-    });
+    }).finally(() => setBusy(false));
   };
 
   const sendText = (e: FormEvent): void => {

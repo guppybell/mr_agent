@@ -27,8 +27,24 @@ export default function SettingsPage() {
   const settings = useLoad(() => api.settings(), []);
   const sessions = useLoad(() => api.sessions(), []);
   const [err, setErr] = useState<string | null>(null);
+  /** The last chosen settings change: shown on top of the server's until that save settles. */
+  const [shownSettings, setShownSettings] = useState<Partial<Settings>>({});
+  /** The last kill-switch pick: picking Off opens the confirm while the switch still shows on. */
+  const [pick, setPick] = useState<{ id: string; level: KillLevel } | null>(null);
+
+  /** A save settled: drop the override, so the server value (or the old one after a failure) shows. */
+  const afterSave = (): void => { setShownSettings({}); };
+
+  /** The session list with the pending kill-switch pick on top (rolled back when its save fails). */
+  const shownSessions: SessionView[] | null = sessions.data
+    ? sessions.data.map(s => (pick && pick.id === s.id ? { ...s, killSwitch: pick.level } : s))
+    : null;
 
   if (!signedIn) return <p>Loading...</p>;
+
+  // The values shown: the server's, with the last chosen change on top while it is in flight, so a
+  // checkbox or radio moves at once; the server reply (or a failed save) ends the override.
+  const shown = settings.data ? { ...settings.data, ...shownSettings } : null;
 
   return (
     <section aria-label="Settings">
@@ -36,15 +52,18 @@ export default function SettingsPage() {
       {err && <p role="alert">{err}</p>}
 
       <h2>Autopilot</h2>
-      {settings.data ? (
+      {shown ? (
         <SettingsForm
-          value={settings.data}
+          value={shown}
           onSave={async (patch) => {
             setErr(null);
+            setShownSettings(prev => ({ ...prev, ...patch }));
             try {
               settings.setData(await api.updateSettings(patch));
+              afterSave();
             } catch (e) {
               setErr(errorText(e));
+              afterSave();
               throw e;
             }
           }}
@@ -56,21 +75,24 @@ export default function SettingsPage() {
       )}
 
       <h2>Kill switch</h2>
-      {sessions.data ? (
-        sessions.data.length === 0 ? (
+      {shownSessions ? (
+        shownSessions.length === 0 ? (
           <p>No linked session.</p>
         ) : (
-          sessions.data.map(s => (
+          shownSessions.map(s => (
             <KillSwitchRow
               key={s.id}
               session={s}
               onSet={async (level) => {
                 setErr(null);
+                setPick({ id: s.id, level });
                 try {
                   const next = await api.killSwitch(s.id, level);
                   sessions.setData((prev: SessionView[] | null) => (prev ?? []).map(x => (x.id === next.id ? next : x)));
                 } catch (e) {
                   setErr(errorText(e));
+                } finally {
+                  setPick(null); // the server list (or the unchanged old level) shows again
                 }
               }}
             />

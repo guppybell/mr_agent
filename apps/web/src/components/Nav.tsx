@@ -37,7 +37,8 @@ export default function Nav({ signedIn: signedInProp }: { signedIn?: boolean } =
 
   return (
     <nav aria-label="Main">
-      {LINKS.map(l => <Link key={l.href} href={l.href}>{l.label}</Link>)}
+      {/* aria-label so the accessible name is exactly the label (page content may contain the same words). */}
+      {LINKS.map(l => <Link key={l.href} href={l.href} aria-label={l.label}>{l.label}</Link>)}
       <span data-testid="live-marker">{live ? 'live' : 'offline'}</span>
       {signedIn && <button type="button" onClick={signOut}>Sign out</button>}
     </nav>
