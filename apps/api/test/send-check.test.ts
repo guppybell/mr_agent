@@ -60,6 +60,22 @@ describe('checkAgentSend', () => {
     expect(r.reasons).toContain('hourly_limit');
   });
 
+  it('allows a send when 3 went to the contact in the last hour', async () => {
+    const sid = await newSession(a);
+    const chatId = await newChat(a, sid, '97151117@s.whatsapp.net');
+    for (let n = 0; n < 3; n++) await send(a, sid, chatId, 'sent', 50 + n, 400 + n);
+    expect(await check(a, chatId, new Date())).toEqual({ ok: true, reasons: [], waitMs: 0 });
+  });
+
+  it('refuses with contact_limit when 4 went to the contact in the last hour', async () => {
+    const sid = await newSession(a);
+    const chatId = await newChat(a, sid, '97151118@s.whatsapp.net');
+    for (let n = 0; n < 4; n++) await send(a, sid, chatId, 'sent', 50 + n, 500 + n);
+    const r = await check(a, chatId, new Date());
+    expect(r.ok).toBe(false);
+    expect(r.reasons).toContain('contact_limit');
+  });
+
   it('does not count cancelled or failed rows', async () => {
     const sid = await newSession(a);
     const chatId = await newChat(a, sid, '97151113@s.whatsapp.net');

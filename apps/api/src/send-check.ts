@@ -6,8 +6,6 @@ import { checkSendGuard, type GuardResult, type Restriction } from '@mr-agent/co
 
 const DAY_MS = 86_400_000;
 const HOUR_MS = 3_600_000;
-// plan 4.13: at most this many sends to one contact in the last hour (send-guard CONTACT_HOURLY_MAX).
-const CONTACT_HOUR_MAX = 4;
 
 interface ChatRow { id: string; session_id: string; kind: 'dm' | 'group'; last_inbound_at: Date | null }
 interface SessionRow {
@@ -60,8 +58,8 @@ export async function checkAgentSend(db: PoolClient, chatId: string, now: Date):
     },
     counts: {
       lastHour: Number(r.session_hour), today: Number(r.session_day),
-      // The contact cap lives in the guard; this count stays under it so it never fires a second time.
-      toContactLastHour: Math.min(Number(r.contact_hour), CONTACT_HOUR_MAX - 1),
+      // The real count; the plan 4.13 per-contact cap (send-guard CONTACT_HOURLY_MAX) is enforced there.
+      toContactLastHour: Number(r.contact_hour),
     },
     lastSendAt: r.session_sent_at,
     lastSendToContactAt: r.chat_sent_at,
