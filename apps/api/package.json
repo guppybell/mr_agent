@@ -1,0 +1,35 @@
+{
+  "name": "@mr-agent/api",
+  "private": true,
+  "type": "module",
+  "description": "Public REST API (Fastify 5) and live updates (Socket.IO 4).",
+  "scripts": {
+    "dev": "tsx src/main.ts",
+    "test": "vitest run",
+    "typecheck": "tsc -p ."
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@aws-sdk/client-s3": "^3.1176.0",
+    "@fastify/multipart": "^10.1.9",
+    "@mr-agent/core": "workspace:*",
+    "@mr-agent/db": "workspace:*",
+    "@mr-agent/shared": "workspace:*",
+    "@simplewebauthn/server": "^14.1.0",
+    "@socket.io/redis-streams-adapter": "^0.3.1",
+    "bullmq": "^6.7.10",
+    "fastify": "^5.12.8",
+    "ioredis": "^6.1.0",
+    "jose": "^6.2.18",
+    "pg": "^8.23.1",
+    "redis": "^6.4.0",
+    "socket.io": "^4.8.4"
+  },
+  "devDependencies": {
+    "@types/pg": "^8.23.1",
+    "socket.io-client": "^4.8.4",
+    "tsx": "^4.23.15"
+  }
+}
