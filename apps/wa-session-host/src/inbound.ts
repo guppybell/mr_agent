@@ -1,15 +1,19 @@
-﻿// Inbound messages: the privacy gate, chat resolution, ingest with the duplicate key, the encrypted raw
+// Inbound messages: the privacy gate, chat resolution, ingest with the duplicate key, the encrypted raw
 // copy for BaileysEngine's getMessage, media at once for one-to-one, lifecycle (revoke / edit / timer),
 // and view-once. Plan 8.2 steps 1-3, 4.7, 4.8, 4.16; contract docs/sessions/S1-connector.md.
 //
 // Order of one incoming message (never reordered):
 //   1. gate     - isPrivate(canonical chat, alt) read from Redis/Postgres BEFORE any text is used, logged
-//                 or stored. Private: nothing is stored, nothing logged, no events, no queues.
+//                 or stored. Private: nothing is stored, nothing logged, no events, no queues. A gate
+//                 failure drops the message at once (fail closed, never stored, never retried).
 //   2. resolve  - canonicalChatJid (4.7): one person never gets two chats.
 //   3. revoke / edit / timer changes touch what is stored; view-once is dropped here (4.16, 4.8).
 //   4. ingest   - PipelineFns.ingestMessage inside withTenant (duplicate key in message_keys).
 //   5. store    - encrypted raw copy in wa_raw_messages; expiry from the chat timer; media for dm live.
 //   6. events   - appendUiEvent with ids only; never message text.
+// Never miss (8.2): steps 2-6 run in their own transaction and are retried with bounded backoff on a
+// transient failure; messages of one chat are stored in arrival order (the engine handler is not awaited).
+// A message that fails every attempt is reported through onFailed and returns 'error'.
 // Never log message text, phone numbers, tokens or keys: ids and counts only.
 import type { Pool, PoolClient } from 'pg';
 import type { NormalizedMessage } from '@mr-agent/core';
@@ -98,6 +102,15 @@ export interface InboundOptions {
   mediaGapMs?: number;
   /** How drafts are marked stale on revoke / edit. */
   drafts?: DraftInvalidator;
+  /**
+   * Gaps between the attempts to store one message (plan 8.2: never miss). Length = retries: four gaps
+   * mean five attempts in all. Default [100, 500, 2000] ms; tests pass [] for no waits.
+   */
+  retryDelaysMs?: number[];
+  /** Injectable wait between attempts (tests pass an immediate one). */
+  sleep?: (ms: number) => Promise<void>;
+  /** Called after the last failed attempt with ids only (wa_message_id, source, attempts, error message). */
+  onFailed?: (f: InboundFailure) => void;
 }
 
 export interface InboundHandleResult {
@@ -113,12 +126,38 @@ interface ChatRow { id: string; jid: string; privacy: string }
 
 const iso = (d: Date): string => d.toISOString();
 
+/** A message that could not be stored after every attempt (ids and a message only, never its text). */
+export interface InboundFailure {
+  waMessageId: string;
+  source: 'live' | 'history';
+  attempts: number;
+  error: string;
+}
+
+/** Bounded retries for a message store (plan 8.2: never miss). One gap per retry, then give up. */
+const RETRY_DELAYS_MS = [100, 500, 2000];
+
+const sleep = (ms: number): Promise<void> => new Promise<void>(r => setTimeout(r, ms));
+
+/** The error for a log line or onFailed: its name and message only (an SQL error carries no row data). */
+const errorName = (e: unknown): string => (e instanceof Error ? `${e.name}: ${e.message}` : String(e));
+
+/** A message whose store is running: its id and the promise the caller (and a redelivery) awaits. */
+interface Pending {
+  waMessageId: string;
+  done: Promise<InboundHandleResult>;
+}
+
 export class Inbound {
   readonly opts: InboundOptions;
   readonly privateList: PrivateChatList;
   readonly ctx: KeyContext;
   /** One media download per message, in order (plan 4.8: one-to-one at once). */
   #mediaChain: Promise<unknown> = Promise.resolve();
+  /** Messages in arrival order: each store starts only when the previous one has finished. */
+  #chatChain: Map<string, Promise<void>> = new Map();
+  /** The running store per message, so a retried delivery waits for it instead of racing it. */
+  #pending: Map<string, Pending> = new Map();
   #unsub: (() => void) | null = null;
   #groupUpdates: Promise<void> = Promise.resolve();
 
@@ -193,14 +232,21 @@ export class Inbound {
 
   /**
    * One message: privacy gate first, then resolve, then store (plan 8.2 steps 1-3). Resolves with the
-   * pipeline status; never throws for a message that could not be stored (returns 'error').
+   * pipeline status; never throws for a message that could not be stored (returns 'error' after the last
+   * attempt, which is also reported through onFailed).
+   *
+   * Never miss (8.2): each attempt runs in its own transaction, so a transient database or Redis failure
+   * rolls back cleanly and the whole message is tried again after a bounded backoff. The callers do not
+   * await the engine handler, so stores are serialised per chat: a later message of the same chat waits
+   * for the earlier one and then takes the next seq. A privacy-check failure is never retried: fail
+   * closed, the message is dropped and never stored.
    */
   async handleMessage(m: NormalizedMessage, src: { source: 'live' | 'history'; raw?: unknown }): Promise<InboundHandleResult> {
-    const kind: Kind = m.isGroup ? 'group' : 'dm';
+    const dm = !m.isGroup && !m.fromMe;
     try {
-      // Step 1: the gate, in its own transaction. A chat with no row of its own is checked under every id
-      // it may have (the person's LID and phone id), so a private chat cannot slip in under the other id.
-      const dm = kind === 'dm' && !m.fromMe;
+      // Step 1: the gate, in its own transaction and with no retry. A chat with no row of its own is
+      // checked under every id it may have (the person's LID and phone id), so a private chat cannot slip
+      // in under the other id. When the list cannot be read the error propagates: the caller fails closed.
       const incoming = dm ? await this.tx(db => canonicalChatJid(db, this.opts.sessionId, m.chatJid, m.senderAltJid ?? null)) : m.chatJid;
       const aliases = dm
         ? [...new Set([incoming, m.chatJid, m.senderAltJid, m.senderJid].filter((j): j is string => typeof j === 'string'))]
@@ -211,13 +257,77 @@ export class Inbound {
       });
       // Private chats are not even resolved into a chats row: nothing is stored for them.
       if (isPrivate) return { status: 'dropped_private' };
-
-      return await this.tx(db => this.#store(db, m, kind, src));
-    } catch {
-      // Nothing is logged for a failed message: its text must never reach a log line.
+    } catch (e) {
+      // Fail closed: an unknown privacy answer drops the message and returns at once, never retried.
+      console.warn('inbound: privacy gate failed, message dropped', m.waId, errorName(e));
       return { status: 'error' };
-
     }
+
+    // A resent message waits for its own running store (never two in flight for one id) and is the same
+    // answer to the caller.
+    const running = this.#pending.get(m.waId);
+    if (running) return await running.done;
+
+    // Per-chat arrival order: the store starts only when the chat's previous one has finished, so seq
+    // follows arrival even without awaiting at the call site.
+    const chatKey = dm ? m.chatJid : `${m.isGroup ? 'group' : 'chat'}:${m.chatJid}`;
+    const prev = this.#chatChain.get(chatKey) ?? Promise.resolve();
+    const done = prev.then(() => this.#storeWithRetry(m, src));
+    const tail = done.then(() => undefined, () => undefined);
+    this.#chatChain.set(chatKey, tail);
+    void tail.then(() => {
+      if (this.#chatChain.get(chatKey) === tail) this.#chatChain.delete(chatKey);
+    });
+    this.#pending.set(m.waId, { waMessageId: m.waId, done });
+    void done.then(
+      () => { if (this.#pending.get(m.waId)?.done === done) this.#pending.delete(m.waId); },
+      () => { if (this.#pending.get(m.waId)?.done === done) this.#pending.delete(m.waId); },
+    );
+    return await done;
+  }
+
+  /** Waits for every queued message store (tests and graceful stop). */
+  async drainMessages(): Promise<void> {
+    while (this.#pending.size) await Promise.allSettled([...this.#pending.values()].map(p => p.done));
+  }
+
+  #retryDelays(): number[] {
+    return this.opts.retryDelaysMs ?? RETRY_DELAYS_MS;
+  }
+
+  /**
+   * Stores one message with bounded backoff. Every attempt is a fresh transaction: a failure rolls it
+   * back, and the retry writes the message from scratch. After the last attempt the failure is reported
+   * through onFailed (ids and the error message only) and the status is 'error'.
+   */
+  async #storeWithRetry(m: NormalizedMessage, src: { source: 'live' | 'history'; raw?: unknown }): Promise<InboundHandleResult> {
+    const kind: Kind = m.isGroup ? 'group' : 'dm';
+    const delays = this.#retryDelays();
+    const attempts = delays.length + 1;
+    const wait = this.opts.sleep ?? sleep;
+    let last: unknown;
+    for (let i = 0; i < attempts; i++) {
+      if (i > 0) await wait(delays[i - 1]);
+      try {
+        return await this.tx(db => this.#store(db, m, kind, src));
+      } catch (e) {
+        last = e;
+        // Ids only: message text, phone numbers and secrets never reach a log line.
+        console.warn('inbound: store attempt failed', m.waId, i + 1, attempts, errorName(e));
+      }
+    }
+    const failure: InboundFailure = {
+      waMessageId: m.waId,
+      source: src.source,
+      attempts,
+      error: errorName(last),
+    };
+    try {
+      this.opts.onFailed?.(failure);
+    } catch (e) {
+      console.error('inbound: onFailed threw', m.waId, errorName(e));
+    }
+    return { status: 'error' };
   }
 
   #rawKey(waId: string): Buffer {
@@ -237,13 +347,20 @@ export class Inbound {
       return { status: 'dropped_private' };
     }
 
-    // Identity (4.7): the sender and its other id become one person.
+    // Identity (4.7): the sender and its other id become one person. Best effort, but in Postgres a failed
+    // statement aborts the whole transaction, so it runs under a SAVEPOINT: on a failure we roll back to
+    // that point and the message still lands (a transient failure is retried by the caller instead).
     if (m.senderJid) {
+      await db.query('SAVEPOINT inbound_identity');
       try {
         await recordIdentity(db, this.opts.accountId, this.opts.sessionId, {
           jid: m.senderJid, altJid: m.senderAltJid, name: m.pushName,
         });
-      } catch { /* identity is best effort; the message still lands */ }
+        await db.query('RELEASE SAVEPOINT inbound_identity');
+      } catch (e) {
+        await db.query('ROLLBACK TO SAVEPOINT inbound_identity');
+        console.warn('inbound: identity not recorded', m.waId, errorName(e));
+      }
     }
 
     // Lifecycle first (4.16): the events touch rows that already exist.

@@ -1,4 +1,4 @@
-﻿// Contract: apps/wa-session-host/test/inbound.test.ts (header comment). Plan 8.2 steps 1-3, 4.7, 4.8;
+// Contract: apps/wa-session-host/test/inbound.test.ts (header comment). Plan 8.2 steps 1-3, 4.7, 4.8;
 // contract docs/sessions/S1-connector.md. Offline: FakeEngine from @mr-agent/wa-engine, the SQL stand-in
 // for S2's pipeline functions (test/support/sql-pipeline.ts), local Postgres 55432, Redis 6379, S3 :9000.
 // Every query runs through withTenant (RLS). Tests use a unique Redis prefix and S3 prefix per run.
@@ -59,6 +59,13 @@ const PN2 = '971509999999@s.whatsapp.net';
 const LID = '777000111@lid';
 const GROUP = '120363012345@g.us';
 
+// Additive trigger (not DDL), so the store transaction sees it under RLS: it makes recordIdentity fail for
+// one session (given in that store transaction's app.fail_identity setting). The jid is a real PN, so
+// recordIdentity really tries to write it; without a SAVEPOINT the failed insert aborts the whole store.
+// afterAll drops the trigger and function again.
+const ID_FAIL_TRIGGER = 'inbound_test_id_fail';
+const ID_FAIL_SQL = `(current_setting('app.fail_identity', true)::jsonb ->> 'session')::uuid`;
+
 beforeAll(async () => {
   db = await createTestDb();
   A = await seedAccount(db, 'A');
@@ -77,10 +84,34 @@ beforeAll(async () => {
   await store.ensureBucket();
   keys = new DataKeys(new LocalKeyWrapper(MASTER));
   engine = new FakeEngine();
+  // The identity-failure test needs a real failing insert inside the store transaction: a trigger raises
+  // only for the session in app.fail_identity (a setting the test's pipeline writes, like app.account_id).
+  // Created as the owner, as seedAccount does; app_user never has DDL rights.
+  const o = await db.owner.connect();
+  try {
+    await o.query(`CREATE OR REPLACE FUNCTION ${ID_FAIL_TRIGGER}() RETURNS trigger AS $fn$
+      BEGIN
+        IF NEW.session_id = ${ID_FAIL_SQL} THEN RAISE EXCEPTION 'test: identity write refused'; END IF;
+        RETURN NEW;
+      END $fn$ LANGUAGE plpgsql`);
+    await o.query(`CREATE TRIGGER ${ID_FAIL_TRIGGER} BEFORE INSERT ON person_identities
+      FOR EACH ROW EXECUTE FUNCTION ${ID_FAIL_TRIGGER}()`);
+  } finally {
+    o.release();
+  }
   await engine.start();
 }, 90_000);
 
 afterAll(async () => {
+  const o = await db?.owner.connect().catch(() => null);
+  if (o) {
+    try {
+      await o.query(`DROP TRIGGER IF EXISTS ${ID_FAIL_TRIGGER} ON person_identities`);
+      await o.query(`DROP FUNCTION IF EXISTS ${ID_FAIL_TRIGGER}()`);
+    } finally {
+      o.release();
+    }
+  }
   await engine?.stop();
   await redis?.quit().catch(() => {});
   await db?.drop();
@@ -307,6 +338,252 @@ describe('expiry sweeper (4.16, accounts_with_expired_messages)', () => {
     expect(out.messages).toBeGreaterThanOrEqual(1);
     const left = await t(c => c.query('SELECT 1 FROM messages WHERE id = $1', [msg.rows[0].id]));
     expect(left.rows.length).toBe(0);
+  });
+});
+
+describe('never miss: failures are retried, order is kept, last failure is reported (8.2)', () => {
+  /** The whole test file's output, so a "no text in logs" claim is checked too. */
+  const captureOutput = () => {
+    const lines: string[] = [];
+    const orig = { log: console.log, info: console.info, warn: console.warn, error: console.error };
+    const take = (...args: unknown[]) => { lines.push(args.map(String).join(' ')); };
+    console.log = take; console.info = take; console.warn = take; console.error = take;
+    return {
+      lines,
+      restore: () => { console.log = orig.log; console.info = orig.info; console.warn = orig.warn; console.error = orig.error; },
+    };
+  };
+
+  const inboundWith = (
+    s: { accountId: string; sessionId: string },
+    extra: { pipeline?: PipelineFns; onFailed?: (f: import('../src/inbound').InboundFailure) => void; redis?: import('../src/private-list').RedisClient },
+  ) => new Inbound({
+    pool: db.app, accountId: s.accountId, sessionId: s.sessionId, redis: extra.redis ?? redis, keys,
+    pipeline: extra.pipeline ?? pipeline, engine, media: store, cachePrefix: PREFIX, mediaGapMs: 0,
+    retryDelaysMs: [], sleep: async () => {}, onFailed: extra.onFailed,
+  });
+
+  it('retries a transient database failure and stores the message once, in order', async () => {
+    let failLeft = 2;
+    /** The chat's next seq is claimed by sqlPipeline itself; this only counts failed attempts. */
+    const flaky: PipelineFns = {
+      ...sqlPipeline,
+      async ingestMessage(c, accountId, i) {
+        const out = await sqlPipeline.ingestMessage(c, accountId, i);
+        if (i.waMessageId === 'RETRY-1' && failLeft > 0) {
+          failLeft--;
+          throw new Error('terminating connection due to administrator command');
+        }
+        return out;
+      },
+    };
+    // Two gaps in the injected backoff: the first message fails twice and is stored on the third attempt.
+    const inbound = new Inbound({
+      pool: db.app, accountId: A.accountId, sessionId: A.sessionId, redis, keys, pipeline: flaky, engine,
+      media: store, cachePrefix: PREFIX, mediaGapMs: 0, retryDelaysMs: [1, 1], sleep: async () => {},
+    });
+    // Two messages of one chat: the first fails twice, the second waits and takes the next seq.
+    const CHAT = '971551112233@s.whatsapp.net';
+    await t(c => c.query(
+      "INSERT INTO chats (account_id, session_id, jid, kind, next_seq) VALUES ($1, $2, $3, 'dm', 100) ON CONFLICT DO NOTHING",
+      [A.accountId, A.sessionId, CHAT]));
+    const p1 = inbound.handleMessage(engine.receive({ waId: 'RETRY-1', chatJid: CHAT, senderJid: CHAT, text: 'first', tsSec: ts(-2) }), { source: 'live' });
+    const p2 = inbound.handleMessage(engine.receive({ waId: 'RETRY-2', chatJid: CHAT, senderJid: CHAT, text: 'second', tsSec: ts(-1) }), { source: 'live' });
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1.status).toBe('inserted');
+    expect(r2.status).toBe('inserted');
+    expect(failLeft).toBe(0);
+    // Stored in arrival order, each once: the second waited for the first.
+    expect(r1.seq).toBe(100);
+    expect(r2.seq).toBe(101);
+    const rows = await t(c => c.query<{ wa_message_id: string; seq: string }>(
+      "SELECT wa_message_id, seq FROM messages WHERE wa_message_id IN ('RETRY-1', 'RETRY-2') ORDER BY seq"));
+    expect(rows.rows.map(x => x.wa_message_id)).toEqual(['RETRY-1', 'RETRY-2']);
+    // The failed transactions left nothing behind: the chat moved on by exactly two seqs (no gaps).
+    const chat = await t(c => c.query<{ next_seq: string }>('SELECT next_seq FROM chats WHERE session_id = $1 AND jid = $2', [A.sessionId, CHAT]));
+    expect(Number(chat.rows[0].next_seq)).toBe(102);
+    // A redelivery of the stored message is still a duplicate, never a second row.
+    const again = await inbound.handleMessage(engine.receive({ waId: 'RETRY-1', chatJid: CHAT, senderJid: CHAT, text: 'first', tsSec: ts(-2) }), { source: 'live' });
+    expect(again.status).toBe('duplicate');
+    // Another instance of the same account sees the same chat, and its seq continues from there.
+    const r3 = await makeInbound(A).handleMessage(engine.receive({ waId: 'RETRY-3', chatJid: CHAT, senderJid: CHAT, text: 'third', tsSec: ts(0) }), { source: 'live' });
+    expect(r3.status).toBe('inserted');
+    expect(r3.seq!).toBe(r2.seq! + 1);
+  });
+
+  it('keeps a chat in arrival order without awaiting, even when the earlier store is slow', async () => {
+    let release: () => void = () => {};
+    const gate = new Promise<void>(r => { release = r; });
+    /** Resolves when the store of a message has really started (its attempt is in flight). */
+    const entered = new Map<string, () => void>();
+    /** Store starts, per message: the later messages must not start while ORD-1 is held. */
+    const started: string[] = [];
+    const slow: PipelineFns = {
+      ...sqlPipeline,
+      async ingestMessage(c, accountId, i) {
+        started.push(i.waMessageId);
+        entered.get(i.waMessageId)?.();
+        if (i.waMessageId === 'ORD-1') await gate;
+        return await sqlPipeline.ingestMessage(c, accountId, i);
+      },
+    };
+    const inbound = inboundWith(B, { pipeline: slow });
+    const when = (id: string) => new Promise<void>(r => { entered.set(id, r); });
+    const in1 = when('ORD-1'), in2 = when('ORD-2'), in3 = when('ORD-3');
+    // Never awaited between deliveries, as the engine handler does not await its listeners.
+    const p1 = inbound.handleMessage(engine.receive({ waId: 'ORD-1', chatJid: PN, senderJid: PN, text: 'one', tsSec: ts(-3) }), { source: 'live' });
+    await in1;
+    const p2 = inbound.handleMessage(engine.receive({ waId: 'ORD-2', chatJid: PN, senderJid: PN, text: 'two', tsSec: ts(-2) }), { source: 'live' });
+    const p3 = inbound.handleMessage(engine.receive({ waId: 'ORD-3', chatJid: PN, senderJid: PN, text: 'three', tsSec: ts(-1) }), { source: 'live' });
+    try {
+      // While the first message is held in its store, the later ones have not even started.
+      await new Promise(r => setTimeout(r, 50));
+      expect(started).toEqual(['ORD-1']);
+    } finally {
+      // Always let the held store finish, or it would hold a pooled connection for the next test.
+      release();
+    }
+    const [, r2] = await Promise.all([in2, in3]);
+    expect(r2).toBeUndefined();
+    const rs = await Promise.all([p1, p2, p3]);
+    expect(rs.map(r => r.status)).toEqual(['inserted', 'inserted', 'inserted']);
+    // One attempt each, in arrival order (a retry would show up as a repeated id).
+    expect(started).toEqual(['ORD-1', 'ORD-2', 'ORD-3']);
+    expect(rs[1].seq!).toBe(rs[0].seq! + 1);
+    expect(rs[2].seq!).toBe(rs[1].seq! + 1);
+    const got = await t(c => c.query<{ wa_message_id: string; seq: string }>(
+      "SELECT wa_message_id, seq FROM messages WHERE wa_message_id IN ('ORD-1', 'ORD-2', 'ORD-3') ORDER BY seq"), B);
+    expect(got.rows.map(r => r.wa_message_id)).toEqual(['ORD-1', 'ORD-2', 'ORD-3']);
+  });
+
+  it('reports a message that fails every attempt through onFailed, logs ids only, and stores nothing', async () => {
+    const failures: import('../src/inbound').InboundFailure[] = [];
+    let attempts = 0;
+    const broken: PipelineFns = {
+      ...sqlPipeline,
+      async ingestMessage() {
+        attempts++;
+        throw new Error('connection terminated unexpectedly');
+      },
+    };
+    const out = captureOutput();
+    const CHAT = '971551114455@s.whatsapp.net';
+    let r;
+    try {
+      await t(c => c.query(
+        "INSERT INTO chats (account_id, session_id, jid, kind) VALUES ($1, $2, $3, 'dm') ON CONFLICT DO NOTHING",
+        [A.accountId, A.sessionId, CHAT]));
+      const inbound = new Inbound({
+        pool: db.app, accountId: A.accountId, sessionId: A.sessionId, redis, keys, pipeline: broken, engine,
+        media: store, cachePrefix: PREFIX, mediaGapMs: 0,
+        retryDelaysMs: [5, 5, 5], sleep: ms => new Promise<void>(res => setTimeout(res, ms)),
+        onFailed: f => failures.push(f),
+      });
+      r = await inbound.handleMessage(engine.receive({ waId: 'FAIL-1', chatJid: CHAT, senderJid: CHAT, text: 'do not log this text' }), { source: 'live' });
+    } finally {
+      out.restore();
+    }
+    expect(r?.status).toBe('error');
+    // One attempt per gap plus the first: the injected backoff has three gaps.
+    expect(attempts).toBe(4);
+    expect(failures.length).toBe(1);
+    expect(failures[0]).toEqual({
+      waMessageId: 'FAIL-1', source: 'live', attempts: 4, error: 'Error: connection terminated unexpectedly',
+    });
+    const msgs = await t(c => c.query("SELECT 1 FROM messages WHERE wa_message_id = 'FAIL-1'"));
+    expect(msgs.rows.length).toBe(0);
+    const keysLeft = await t(c => c.query("SELECT 1 FROM message_keys WHERE wa_message_id = 'FAIL-1'"));
+    expect(keysLeft.rows.length).toBe(0);
+    const logs = out.lines.join('\n');
+    expect(logs).toContain('FAIL-1');
+    expect(logs).not.toContain('do not log this text');
+    expect(logs).not.toContain('971551114455');
+  });
+
+  it('never retries nor stores a message whose privacy check fails (fail closed)', async () => {
+    // Redis is gone, so the private list cannot be read and the gate fails before any store. A session of
+    // its own: other Inbound instances share the session's list in this process and hold it in memory.
+    const s = await seedAccount(db, 'gatefail');
+    const tx = <T>(fn: (c: import('pg').PoolClient) => Promise<T>) => withTenant(db.app, s.accountId, fn);
+    let gateCalls = 0;
+    const deadRedis = {
+      get: async () => { gateCalls++; throw new Error('ECONNREFUSED'); },
+      del: async () => 0, set: async () => 'OK',
+    } as unknown as import('../src/private-list').RedisClient;
+    let ingestSeen = 0;
+    const counting: PipelineFns = {
+      ...sqlPipeline,
+      async ingestMessage(c, accountId, i) { ingestSeen++; return await sqlPipeline.ingestMessage(c, accountId, i); },
+    };
+    const failures: import('../src/inbound').InboundFailure[] = [];
+    const out = captureOutput();
+    let r;
+    try {
+      await PrivateChatList.invalidateIn(redis, s.sessionId, PREFIX);
+      const inbound = inboundWith(s, { pipeline: counting, redis: deadRedis, onFailed: f => failures.push(f) });
+      r = await inbound.handleMessage(engine.receive({ waId: 'PRIV-FAIL-1', chatJid: '971500000001@s.whatsapp.net', senderJid: '971500000001@s.whatsapp.net', text: 'secret' }), { source: 'live' });
+    } finally {
+      out.restore();
+    }
+    expect(r?.status).toBe('error');
+    expect(ingestSeen).toBe(0);
+    expect(failures.length).toBe(0);
+    // A retry would read the unreadable list again: the gate ran exactly once, with no backoff.
+    expect(gateCalls).toBe(1);
+    const msgs = await tx(c => c.query("SELECT 1 FROM messages WHERE wa_message_id = 'PRIV-FAIL-1'"));
+    expect(msgs.rows.length).toBe(0);
+    const chats = await tx(c => c.query("SELECT 1 FROM chats WHERE jid = '971500000001@s.whatsapp.net'"));
+    expect(chats.rows.length).toBe(0);
+    expect(out.lines.join('\n')).not.toContain('secret');
+  });
+});
+
+describe('identity failure does not lose the message (SAVEPOINT)', () => {
+  it('stores the message even when recordIdentity fails inside the same transaction', async () => {
+    const s = await seedAccount(db, 'idfail');
+    let storeTries = 0;
+    // The trigger (see beforeAll) raises on person_identities for the session named in app.fail_identity;
+    // the test's pipeline sets it, in the same transaction, just before the identity write runs.
+    const failingIdentity: PipelineFns = {
+      ...sqlPipeline,
+      async ingestMessage(c, accountId, i) {
+        storeTries++;
+        await c.query('SELECT set_config($1, $2, true)', ['app.fail_identity', JSON.stringify({ session: s.sessionId })]);
+        return await sqlPipeline.ingestMessage(c, accountId, i);
+      },
+    };
+    const inbound = new Inbound({
+      pool: db.app, accountId: s.accountId, sessionId: s.sessionId, redis, keys, pipeline: failingIdentity,
+      engine, media: store, cachePrefix: PREFIX, mediaGapMs: 0, retryDelaysMs: [], sleep: async () => {},
+    });
+    const r = await inbound.handleMessage(engine.receive({ waId: 'IDFAIL-1', chatJid: PN, senderJid: PN, text: 'still stored' }), { source: 'live' });
+    // The setting is transaction-local, so the retry (delays []) never fires the trigger: one store.
+    expect(storeTries).toBe(1);
+    expect(r.status).toBe('inserted');
+    const msg = await withTenant(db.app, s.accountId, c => c.query<{ text: string | null }>(
+      "SELECT text FROM messages WHERE wa_message_id = 'IDFAIL-1'"));
+    expect(msg.rows.length).toBe(1);
+    expect(msg.rows[0].text).toBe('still stored');
+    // The identity rows were written too (the savepoint rolled the failure back and the store carried on).
+    const ids = await withTenant(db.app, s.accountId, c => c.query(
+      'SELECT 1 FROM person_identities WHERE jid = $1', [PN]));
+    expect(ids.rows.length).toBe(1);
+  });
+
+  it('without the SAVEPOINT the same failure aborts the transaction (the old loss)', async () => {
+    // Proves the trigger really fails a statement: with no savepoint in between, the next statement of the
+    // transaction fails with 25P02 and the caller's store would return 'error' and lose the message.
+    const s = await seedAccount(db, 'idfail2');
+    await expect(withTenant(db.app, s.accountId, async c => {
+      await c.query('SELECT set_config($1, $2, true)', ['app.fail_identity', JSON.stringify({ session: s.sessionId })]);
+      const p = await c.query<{ id: string }>('INSERT INTO persons (account_id, name) VALUES ($1, null) RETURNING id', [s.accountId]);
+      await expect(c.query(
+        "INSERT INTO person_identities (account_id, session_id, jid, kind, person_id) VALUES ($1, $2, '971500000099@s.whatsapp.net', 'pn', $3)",
+        [s.accountId, s.sessionId, p.rows[0].id],
+      )).rejects.toThrow(/identity write refused/);
+      // The transaction is aborted now: the next statement fails instead of storing the message.
+      await c.query('SELECT 1');
+    })).rejects.toThrow(/current transaction is aborted/);
   });
 });
 
