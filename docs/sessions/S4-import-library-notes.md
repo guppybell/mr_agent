@@ -15,15 +15,16 @@
 ## Run and test
 `MR_AGENT_ROOT=<worktree> node scripts/check.mjs --tsc=packages/importer,packages/library,packages/core packages/importer/test packages/library/test packages/core/test packages/db/test/rls.test.ts`
 Doc parser: `cd apps/doc-parser && python -m unittest discover -s tests -t .` (service options: see its README).
-Result: 280/280 TypeScript tests and type checks pass. Python: 37 run, OK, 3 skipped.
+Result: 308/308 TypeScript tests and type checks pass. Python: 37 run, OK, 3 skipped.
 
 ## Faked or not verified
 - Embeddings: fake only (model undecided). Docling is not installed: real PDF parsing never ran, Docker image never built.
-- Raw export storage: interface + in-memory only. No S3 store and no S3 72-hour lifecycle rule yet.
+- S3 storage built and tested on the local S3 (:9000): `s3RawStore` + `ensureExportsLifecycle` (importer), `s3DocStore`, `uploadDocument`, `removeDocument` (library). The 3-day rule's real expiry is untested (the test also accepts a server without lifecycle support); AWS is untested. S3 rule is in whole days, so `sweepRawFiles` must still enforce 72h.
+- To wire: callers pass S3_ENDPOINT/S3_ACCESS_KEY/S3_SECRET_KEY; create buckets at setup (`ensureDocBucket`, `ensureExportsLifecycle`).
 - Vault: local key only (no AWS KMS). All fixtures synthetic; masking is untested on real messy exports.
 
 ## Open issues / contract requests
-- Needs an owner (S2/master): API upload routes and `export-import` / `library-parse` queue consumers, scheduled sweepRawFiles, S3 RawStore.
+- Needs an owner (S2/master): API upload routes and `export-import` / `library-parse` queue consumers, scheduled sweepRawFiles.
 - Request: add env names `DOC_PARSER_URL`, `EMBEDDINGS_URL` to shared config; add `export_mask_maps` to the CONTRACTS S4 table.
 - Process: most contracts and many tests were lead-written before the owner's "workers write everything" rule; later code and fixes were worker-written.
 - Plan run: several worker jobs failed first time and were rerun; one of my tests had a bug (worker fixed it). A privacy bug (unmasked system/deleted lines) was found in review and fixed.
