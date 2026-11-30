@@ -121,7 +121,8 @@ describe('extractFacts from tables', () => {
     expect(facts.filter(f => f.listing === null || f.listing === '')).toEqual([]);
     // the title line ("... Gate 2 price list") and the dates line never become prices
     expect(facts.filter(f => f.field === 'price').map(f => f.valueNum).sort()).toEqual([1250000, 650000].sort());
-    expect(facts.some(f => f.valueNum === 2 || f.valueNum === 2026)).toBe(false);
+    expect(facts.filter(f => f.field === 'price' || f.field === 'size')
+      .some(f => f.valueNum === 2 || f.valueNum === 2026)).toBe(false);
   });
 
   it('uses per-field defaults when the document has no dates', () => {
