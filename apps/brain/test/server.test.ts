@@ -345,6 +345,34 @@ describe('main.ts wiring', () => {
     await expect(startBrain({ env, dbModule: fakeDb().module, logger: captureLogger() })).rejects.toMatchObject({ code: 'missing_database_url' });
   });
 
+  it('never falls back to DATABASE_URL (the owner role; CONTRACTS rule 6)', async () => {
+    const { APP_DATABASE_URL: _a, ...rest } = ENV;
+    const ownerOnly = { ...rest, DATABASE_URL: 'postgres://owner:pw@127.0.0.1:55432/none' };
+    await expect(startBrain({ env: ownerOnly, dbModule: fakeDb().module, logger: captureLogger() }))
+      .rejects.toMatchObject({ code: 'missing_database_url' });
+    // Also in fake mode, where no db module is required.
+    await expect(startBrain({ env: { ...ownerOnly, BRAIN_FAKE: '1' }, logger: captureLogger() }))
+      .rejects.toMatchObject({ code: 'missing_database_url' });
+  });
+
+  it('uses the loaded db module (enqueueSend + withTenant) when dbModule is not given', async () => {
+    const db = fakeDb();
+    const logger = captureLogger();
+    const model = (await import('@mr-agent/brain')).fakeModel();
+    const app = await startBrain({ env: ENV, model, logger, importer: async () => db.module });
+    try {
+      expect(app.port).toBe(PORTS.brain);
+      expect((await post(`http://127.0.0.1:${app.port}`, validBody())).status).toBe(500);
+      expect(db.calls.some(c => c.fn === 'enqueueSend')).toBe(false);
+    } finally {
+      await app.close();
+    }
+    // A loaded module without withTenant is rejected the same way as a missing one.
+    const noTenant = { enqueueSend: db.module.enqueueSend };
+    await expect(startBrain({ env: ENV, model, logger: captureLogger(), importer: async () => noTenant }))
+      .rejects.toMatchObject({ code: 'enqueue_send_missing' });
+  });
+
   it('fails clearly when @mr-agent/db cannot be imported (not built yet)', async () => {
     await expect(loadDbModule(async () => { throw new Error('Cannot find package @mr-agent/db'); }))
       .rejects.toMatchObject({ code: 'db_module_missing' });
