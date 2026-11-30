@@ -62,6 +62,8 @@ export default function ConnectPage() {
   const [history, setHistory] = useState<{ percent: number | null; done: boolean } | null>(null);
   const [restriction, setRestriction] = useState<string | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
+  /** The privacy choices were saved: the pairing code has served its purpose and is no longer shown. */
+  const [saved, setSaved] = useState(false);
   const [chats, setChats] = useState<ChatSummary[] | null>(null);
   const [chatsError, setChatsError] = useState<string | null>(null);
 
@@ -113,6 +115,16 @@ export default function ConnectPage() {
   const closePicker = () => {
     setPickerOpen(false);
     void sessions.reload(); // privacyDone may have changed
+  };
+
+  /**
+   * The picker saved. Its "Saved." message disappears with it, so Connect says the same thing in its
+   * own status line, then closes the picker and offers "Reopen privacy picker".
+   */
+  const pickerSaved = () => {
+    setError(null);
+    setSaved(true);
+    closePicker();
   };
 
   const toggle = (id: string) => setTicks(t => ({ ...t, [id]: !t[id] }));
@@ -188,19 +200,22 @@ export default function ConnectPage() {
 
       {error && <p role="alert">{error}</p>}
 
+      {/* One status message: the same words the picker shows while it is open. It replaces the pairing
+          code, which is no longer needed once the choices are saved. */}
+      {saved && <p role="status" data-testid="privacy-saved">Saved. You can change these choices later from Connect.</p>}
       <section aria-label="Link status">
         <h2>Link status</h2>
         {!sessionId ? <p>Not started yet.</p> : (
           <>
             <p data-testid="link-state">{stateText(state)}</p>
             {restriction && <p role="alert" data-testid="restriction">WhatsApp restriction: {restriction}</p>}
-            {pairingCode && (
+            {pairingCode && !saved && (
               <p>
                 Enter this code in WhatsApp &gt; Linked devices &gt; Link a device &gt; &quot;Link with phone number instead&quot;:{' '}
                 <output data-testid="pairing-code" dir="ltr">{pairingCode}</output>
               </p>
             )}
-            {qr && (
+            {qr && !saved && (
               <p>
                 QR string (show it as a QR code, or scan it from the text):{' '}
                 <output data-testid="qr-string" dir="ltr">{qr}</output>
@@ -229,7 +244,7 @@ export default function ConnectPage() {
             sessionId={sessionId}
             chats={chats ?? []}
             onChatUpdated={next => setChats(prev => (prev ?? []).map(c => (c.id === next.id ? next : c)))}
-            onDone={closePicker}
+            onDone={pickerSaved}
           />
         </>
       )}

@@ -187,6 +187,8 @@ export default function PrivacyPicker({ sessionId, chats, onDone, onChatUpdated 
       <button type="button" onClick={() => void submit()} disabled={submitting}>
         Save these choices
       </button>
+      {/* A plain <p role="status">, not <output>: <output> is also a status role, so the pairing code
+          above would compete with this message for the one status a screen reader announces. */}
       {done && <p role="status">Saved. You can change these choices later from Connect.</p>}
     </section>
   );
