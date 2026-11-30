@@ -170,7 +170,10 @@ function parseTranscript(
     return parseExport(transcript, dateOrder ? { dateOrder } : undefined);
   } catch (err) {
     if (err instanceof ExportFileError) throw new PipelineError('bad_export', `unreadable export: ${err.code}`);
-    throw new PipelineError('bad_export', `parse failed: ${(err as Error).message.slice(0, 80)}`);
+    // A parser message can quote the input (a bad line, a date): mask it with a fresh Masker, so
+    // the error can never carry a raw phone number or email.
+    const detail = new Masker().mask((err as Error).message).slice(0, 80);
+    throw new PipelineError('bad_export', `parse failed: ${detail}`);
   }
 }
 
@@ -457,7 +460,9 @@ export async function stageExport(deps: PipelineDeps, input: StageExportInput): 
         senderMasked: m.sender === null ? null : masker.mask(m.sender),
         fromMe,
         kind: m.kind,
-        textMasked: skip ? m.text : masker.mask(m.text),
+        // Every row goes through the masker (plan 10 step 6): system and deleted lines carry
+        // personal data too ("+971 50 123 4567 added you").
+        textMasked: masker.mask(m.text),
         attachment: m.attachment === undefined ? null : masker.mask(m.attachment),
         baseKey: fpInput === null ? null : fingerprintKey(fpInput),
         status: skip ? 'skipped' : 'gap',
