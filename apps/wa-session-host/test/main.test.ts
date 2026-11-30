@@ -4,18 +4,20 @@
 // Offline: local Postgres 55432, Redis 6379, S3 :9000 (unique prefix, bucket created if missing); injected
 // clock, no timers of our own; every client is closed in afterAll. This test writes no files.
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createClient } from 'redis';
 import { S3Client } from '@aws-sdk/client-s3';
-import { DataKeys, FakeEngine, LocalKeyWrapper, keyWrapperFromEnv } from '@mr-agent/wa-engine';
+import { DataKeys, FakeEngine, LocalKeyWrapper, keyWrapperFromEnv, seal, usePgAuthState } from '@mr-agent/wa-engine';
 import { PORTS } from '@mr-agent/shared';
+import { withTenant } from '@mr-agent/db';
 import { createTestDb, seedAccount } from '../../../packages/db/test/helpers';
 import type { TestDb } from '../../../packages/db/test/helpers';
 import { sqlPipeline } from './support/sql-pipeline';
 import { createQuarantineS3 } from '../src/quarantine-s3';
 import type { QuarantineS3 } from '../src/quarantine-s3';
-import { parseEnv, resolveEgress, loadEgress, buildHost, controlHost, rawMessageReader } from '../src/main';
+import { parseEnv, resolveEgress, loadEgress, buildHost, controlHost, rawMessageReader, startHost } from '../src/main';
 
 const PREFIX = `test-main-${Date.now()}`;
 const TOKEN = `main-test-token-${PREFIX}`;
@@ -137,7 +139,7 @@ describe('wiring (no socket, no real WhatsApp)', () => {
     const env = { ...parseEnv(baseEnv()), accountId: A.accountId, sessionId: A.sessionId };
     const engine = new FakeEngine({ echoSends: false });
     const keys = new DataKeys(new LocalKeyWrapper(MASTER));
-    const host = buildHost({ env, pool: db.app, redis, pipeline: sqlPipeline, engine, quarantines3: s3, keys });
+    const host = buildHost({ env, pool: db.app, redis, pipeline: sqlPipeline, engine, quarantines3: s3, keys, wipe: async () => {} });
     try {
       expect(host.state).toBe('idle');
       const view = controlHost(host);
@@ -156,7 +158,7 @@ describe('wiring (no socket, no real WhatsApp)', () => {
     const env = { ...parseEnv(baseEnv()), accountId: A.accountId, sessionId: A.sessionId };
     const keys = new DataKeys(new LocalKeyWrapper(MASTER));
     const engine = new FakeEngine({ echoSends: false });
-    const host = buildHost({ env, pool: db.app, redis, pipeline: sqlPipeline, engine, quarantines3: s3, keys });
+    const host = buildHost({ env, pool: db.app, redis, pipeline: sqlPipeline, engine, quarantines3: s3, keys, wipe: async () => {} });
     try {
       const read = rawMessageReader(host.inbound);
       expect(await read({ remoteJid: 'x@s.whatsapp.net', id: 'NOT-STORED', fromMe: false })).toBeUndefined();
@@ -167,5 +169,32 @@ describe('wiring (no socket, no real WhatsApp)', () => {
     } finally {
       await host.stop();
     }
+  });
+
+  it('start() wires the 401 wipe: login keys are deleted and the cached data key is forgotten (4.11)', async () => {
+    const S = await seedAccount(db, 'Wipe');
+    const env = { ...parseEnv(baseEnv()), accountId: S.accountId, sessionId: S.sessionId, controlPort: 0 };
+    const ctx = { accountId: S.accountId, sessionId: S.sessionId };
+    const keys = new DataKeys(new LocalKeyWrapper(MASTER));
+    const auth = await usePgAuthState({ pool: db.app, ...ctx, keys });
+    await auth.saveCreds();
+    const dek = await withTenant(db.app, S.accountId, dbc => keys.current(dbc, ctx));
+    await withTenant(db.app, S.accountId, dbc => dbc.query(
+      `INSERT INTO wa_signal_keys (session_id, type, key_id, account_id, ciphertext, dek_version)
+       VALUES ($1, 'pre-key', $2, $3, $4, $5)`,
+      [S.sessionId, String(randomUUID()), S.accountId, seal(dek.dek, Buffer.from('x'), Buffer.from('signal')), dek.version]));
+    const stored = async (): Promise<[number, number]> => withTenant(db.app, S.accountId, async dbc => {
+      const c = await dbc.query<{ n: number }>('SELECT count(*)::int n FROM wa_auth_creds WHERE session_id = $1', [S.sessionId]);
+      const k = await dbc.query<{ n: number }>('SELECT count(*)::int n FROM wa_signal_keys WHERE session_id = $1', [S.sessionId]);
+      return [c.rows[0].n, k.rows[0].n];
+    });
+    expect(await stored()).toEqual([1, 1]);
+    // The entrypoint's own start(): the host it builds must carry a wipe, or the keys stay stored (the bug).
+    const started = await startHost(env, { pool: db.app, quarantines3: s3, pipeline: sqlPipeline });
+    expect(started.wired?.wipe).toBeTypeOf('function');
+    await started.wired?.wipe?.();
+    expect(await stored()).toEqual([0, 0]);
+    // The forgotten key: the same version is re-read from tenant_keys (RLS) instead of the cache.
+    expect(await withTenant(db.app, S.accountId, dbc => keys.get(dbc, ctx, dek.version))).toEqual(dek.dek);
   });
 });

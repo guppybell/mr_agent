@@ -20,6 +20,7 @@ import { withTenant } from '@mr-agent/db';
 import {
   BaileysEngine, DataKeys, GroupMetadataCache, RedisCacheStore, keyWrapperFromEnv, usePgAuthState,
 } from '@mr-agent/wa-engine';
+import type { PgAuthState } from '@mr-agent/wa-engine';
 import { SessionHost, SessionQueries } from './session-host';
 import type { SessionHostOptions } from './session-host';
 import { createControlApi } from './control-api';
@@ -130,13 +131,15 @@ export interface BuildHostInput {
   engine: ChannelAdapter;
   quarantines3: QuarantineS3;
   keys: DataKeys;
+  /** Deletes the login's keys on a 401 logout (plan 4.11); required so no host ever leaves keys stored. */
+  wipe: () => Promise<void>;
 }
 
 /** SessionHost with the host-process defaults (real clock; the process owns its timers). */
 export function buildHost(i: BuildHostInput): SessionHost {
   const o: SessionHostOptions = {
     pool: i.pool, accountId: i.env.accountId, sessionId: i.env.sessionId, redis: i.redis, keys: i.keys,
-    pipeline: i.pipeline, engine: i.engine, quarantines3: i.quarantines3, now: () => Date.now(),
+    pipeline: i.pipeline, engine: i.engine, quarantines3: i.quarantines3, wipe: i.wipe, now: () => Date.now(),
   };
   return new SessionHost(o);
 }
@@ -154,21 +157,63 @@ export function controlHost(h: SessionHost): ControlHost {
   };
 }
 
-/** Starts the real clients, engine, host and control API. Only main() calls this; tests never do. */
-async function start(env: HostEnv): Promise<void> {
+/** Where start() hands its clients: `wired` holds the host's SessionHostOptions once it is built. */
+export interface Started { wired: SessionHostOptions | null }
+
+/** start()'s inputs; everything left out is opened from env, as in the process (main()). */
+export interface StartDeps {
+  /**
+   * The pg pool start() uses (main() opens and closes the process's own). A test hands in its tenant
+   * client here; the host never ends a caller's pool.
+   */
+  pool?: Pool;
+  /** The store (bucket already ensured); default: S3 from this process's env. */
+  quarantines3?: QuarantineS3;
+  /** The pipeline functions (S2); default: the @mr-agent/db ones. */
+  pipeline?: PipelineFns;
+  /** Offline tests only: start() stops after building the host, before any timer or socket. */
+  buildOnly?: true;
+}
+
+/**
+ * start() for a test: the same wiring, but with the caller's pool and store, and it stops once the
+ * host exists. Only main() runs the full process.
+ */
+export function startHost(env: HostEnv, deps: Omit<StartDeps, 'buildOnly'>): Promise<Started> {
+  const out = { wired: null } as Started;
+  return start(env, { ...deps, buildOnly: true }, out).then(() => out);
+}
+
+/** Builds the host's options with the login wipe wired in (plan 4.11); the one place that does. */
+function hostOptions(env: HostEnv, o: {
+  pool: Pool; redis: RedisClient; pipeline: PipelineFns; engine: ChannelAdapter; quarantines3: QuarantineS3;
+  keys: DataKeys; auth: PgAuthState;
+}): SessionHostOptions {
+  // Plan 4.11 / 4.4: a 401 logout deletes the login's keys, then the cached DEKs go with them.
+  const wipe = async (): Promise<void> => {
+    await o.auth.wipe('logged_out');
+    o.keys.forget(env.sessionId);
+  };
+  return {
+    pool: o.pool, accountId: env.accountId, sessionId: env.sessionId, redis: o.redis, keys: o.keys,
+    pipeline: o.pipeline, engine: o.engine, quarantines3: o.quarantines3, wipe, now: () => Date.now(),
+  };
+}
+
+async function start(env: HostEnv, deps: StartDeps, out: Started): Promise<void> {
   const log = (msg: string, fields: Record<string, unknown> = {}): void =>
     console.log(JSON.stringify({ service: 'wa-session-host', sessionId: env.sessionId, at: new Date().toISOString(), msg, ...fields }));
 
-  const pool = new pg.Pool({ connectionString: env.databaseUrl, max: 8 });
+  const pool = deps.pool ?? new pg.Pool({ connectionString: env.databaseUrl, max: 8 });
   const client = createClient({ url: env.redisUrl });
   client.on('error', (err: Error) => log('redis error', { error: err.name }));
   await client.connect();
   const redis = byType<RedisClient>(client);
-  const s3 = createQuarantineS3();
+  const s3 = deps.quarantines3 ?? createQuarantineS3();
   await s3.store.ensureBucket();
 
   const keys = new DataKeys(keyWrapperFromEnv(env.kms));
-  const pipeline = await loadDbPipeline();
+  const pipeline = deps.pipeline ?? await loadDbPipeline();
   const egress = await loadEgress({ pool, accountId: env.accountId, sessionId: env.sessionId });
   // Fail closed: a session with a proxy record never falls back to the machine's own address.
   if (egress.blocked) throw new Error(`session egress credentials missing (secret ${egress.secretRef}); refusing to connect directly`);
@@ -187,11 +232,16 @@ async function start(env: HostEnv): Promise<void> {
     proxyUrl: egress.proxyUrl,
   });
 
-  const host = buildHost({ env, pool, redis, pipeline, engine, quarantines3: s3, keys });
+  // The host's own timers only run after start(); the caller's timers here may sleep in tests.
+  const o = hostOptions(env, { pool, redis, pipeline, engine, quarantines3: s3, keys, auth });
+  out.wired = o;
+  const host = new SessionHost(o);
   inbound = host.inbound;
+  if (deps.buildOnly) return;
   const api: ControlApi = createControlApi({ host: controlHost(host), token: env.token, port: env.controlPort });
   const port = await api.listen();
   log('control API listening', { port, proxy: egress.proxyUrl !== null });
+  const timers: ReturnType<typeof setInterval>[] = [];
 
   // Outer loops only schedule: a tick or a drain never overlaps itself.
   let ticking = false;
@@ -200,24 +250,26 @@ async function start(env: HostEnv): Promise<void> {
     ticking = true;
     void host.tick().catch(() => {}).finally(() => { ticking = false; });
   }, 30_000);
+  timers.push(tickTimer);
   let sending = false;
   const sendTimer = setInterval(() => {
     if (sending) return;
     sending = true;
     void host.drainOutbox().catch(() => {}).finally(() => { sending = false; });
   }, 2_000);
+  timers.push(sendTimer);
 
   let stopping = false;
   const stop = async (signal: string): Promise<void> => {
     if (stopping) return;
     stopping = true;
     log('shutting down', { signal });
-    clearInterval(tickTimer);
-    clearInterval(sendTimer);
+    for (const t of timers) clearInterval(t);
     await api.close().catch(() => {});
     await host.stop().catch(() => {});
     await client.quit().catch(() => {});
-    await pool.end().catch(() => {});
+    // This process opened the pool (start()); a pool handed in by a caller stays theirs.
+    if (pool !== deps.pool) await pool.end().catch(() => {});
     process.exit(0);
   };
   process.on('SIGTERM', () => void stop('SIGTERM'));
@@ -228,7 +280,9 @@ async function start(env: HostEnv): Promise<void> {
 }
 
 export async function main(): Promise<void> {
-  await start(parseEnv());
+  const env = parseEnv();
+  // The process opens its own pool; start() closes it on shutdown (StartDeps.pool stays the caller's).
+  await start(env, {}, { wired: null });
 }
 
 // Only when executed directly (tsx src/main.ts); importing this file opens no socket and no client.
