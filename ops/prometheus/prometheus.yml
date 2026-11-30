@@ -1,0 +1,23 @@
+# Prometheus (plan 13 monitoring). 15 s scrape so the 60-second disconnect page is possible (r20 7.4).
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - rules.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ['alertmanager:9093']
+
+scrape_configs:
+  - job_name: mr-agent-session-hosts
+    static_configs:
+      - targets: ['session-host-1:4300', 'session-host-2:4300']
+  - job_name: mr-agent-workers
+    static_configs:
+      - targets: ['workers:9464']
+  - job_name: mr-agent-api
+    static_configs:
+      - targets: ['api:9464']

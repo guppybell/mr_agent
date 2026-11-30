@@ -1,0 +1,36 @@
+# Chaos drills (plan 13 item 2, S7). A separate project so drills never touch the shared stack:
+#   docker compose -p mr-agent-chaos -f scripts/chaos/docker-compose.chaos.yml up -d
+# Host ports differ from the shared stack's: Postgres 56432, Redis 56379.
+name: mr-agent-chaos
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_USER: mr_agent
+      POSTGRES_PASSWORD: mr_agent_dev
+      POSTGRES_DB: mr_agent
+    ports: ["56432:5432"]
+    volumes:
+      - chaos_pgdata:/var/lib/postgresql/data
+      - ../../infra/postgres/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mr_agent -d mr_agent"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7.4-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    ports: ["56379:6379"]
+    volumes: [chaos_redisdata:/data]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  chaos_pgdata:
+  chaos_redisdata:

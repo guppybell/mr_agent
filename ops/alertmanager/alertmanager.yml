@@ -1,0 +1,40 @@
+# Alertmanager routing for a one-person team (plan 13, review O1).
+# An agent's own problem goes to that agent (push) AND to our morning work list.
+# A person on our side is paged only for system-wide problems.
+route:
+  receiver: morning-list            # default: morning work list, no wake-up
+  group_wait: 10s                   # keeps the disconnect page inside 60 s
+  group_interval: 5m
+  repeat_interval: 4h
+  routes:
+    - matchers: ['route="system"']
+      receiver: on-call-page
+      group_wait: 10s
+      repeat_interval: 30m
+    - matchers: ['route="agent"']
+      receiver: agent-push
+      group_wait: 10s
+      repeat_interval: 1h
+      continue: true                # also goes to the morning list below
+    - matchers: ['route="morning"']
+      receiver: morning-list
+
+inhibit_rules:
+  # A fleet-wide outage already pages; do not also push every agent at once.
+  - source_matchers: ['route="system"']
+    target_matchers: ['route="agent"']
+    equal: []
+
+receivers:
+  - name: morning-list              # our morning work list (email/slack digest), no wake-up
+    webhook_configs:
+      - url: 'http://workers:9464/alerts/morning'
+        send_resolved: true
+  - name: agent-push                # one agent's problem: push to that agent's devices
+    webhook_configs:
+      - url: 'http://workers:9464/alerts/agent-push'
+        send_resolved: true
+  - name: on-call-page              # system-wide only: wakes the person on our side
+    webhook_configs:
+      - url: 'http://workers:9464/alerts/on-call'
+        send_resolved: true
