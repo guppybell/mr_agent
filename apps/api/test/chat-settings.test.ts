@@ -159,15 +159,20 @@ describe('PATCH /v1/chats/:id', () => {
     ] as const) {
       const g = await chat(t, `120363${String(++n).padStart(9, '0')}@g.us`);
       const [count, status] = entries;
-      // S1's group_members table is not migrated here yet (columns unknown, so accept either jid column).
-      await h.db.owner.query(`CREATE TABLE IF NOT EXISTS group_members (session_id uuid NOT NULL, group_jid text NOT NULL)`);
-      await h.db.owner.query('GRANT SELECT ON group_members TO app_user');
+      // S1's real tables (100_connector.sql): groups is keyed by (session_id, jid), group_members by
+      // (session_id, group_jid, member_jid) and needs a member per row.
       const jid = (await SQL(t, async c => (await c.query<{ jid: string }>('SELECT jid FROM chats WHERE id = $1', [g])).rows[0].jid));
       const m = await queued(t, g, 'agent', `group-${g}`);
-      await h.db.owner.query('DELETE FROM group_members');
       await h.db.owner.query(
-        `INSERT INTO group_members (session_id, group_jid) SELECT $1, $2::text FROM generate_series(1, $3)`,
-        [t.sessionId, jid, count]);
+        `INSERT INTO groups (session_id, jid, account_id, size) VALUES ($1, $2, $3, $4)
+         ON CONFLICT (session_id, jid) DO UPDATE SET size = EXCLUDED.size`,
+        [t.sessionId, jid, t.accountId, count]);
+      await h.db.owner.query(`DELETE FROM group_members WHERE session_id = $1 AND group_jid = $2`, [t.sessionId, jid]);
+      await h.db.owner.query(
+        `INSERT INTO group_members (session_id, group_jid, member_jid, account_id)
+         SELECT $1, $2::text, '9715' || lpad(g::text, 10, '0') || '@s.whatsapp.net', $4::uuid
+           FROM generate_series(1, $3) AS g`,
+        [t.sessionId, jid, count, t.accountId]);
       expect((await patch(`/v1/chats/${g}`, { replyMode: 'autopilot' })).statusCode, `count ${count}`).toBe(status);
       // Confirmed always goes through; switching back to approve changes nothing for the agent's sends.
       if (status === 422) expect((await patch(`/v1/chats/${g}`, { replyMode: 'autopilot', largeGroupConfirmed: true })).statusCode).toBe(200);

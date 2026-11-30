@@ -37,24 +37,16 @@ async function audit(db: PoolClient, accountId: string, userId: string, action: 
 }
 
 /**
- * Member count of a group chat from `group_members` (owned by S1, so the table may not exist yet). The
- * existence check runs through to_regclass and the column name through information_schema, so a missing
- * table or column is "unknown size" instead of an error. RLS keeps the count inside the tenant.
- * null means the size is unknown.
+ * Member count of a group chat from `group_members` (100_connector.sql: keyed by session_id, group_jid,
+ * member_jid; members that left are filtered out). RLS keeps the count inside the tenant. If the group
+ * has no member rows at all, its size is unknown (null): the autopilot needs the agent's confirmation.
  */
 async function memberCount(db: PoolClient, sessionId: string, jid: string): Promise<number | null> {
-  const reg = await db.query<{ t: string | null }>("SELECT to_regclass('public.group_members')::text AS t");
-  if ((reg.rows[0]?.t ?? null) === null) return null;
-  // The table may not be readable by app_user yet (not migrated, or no grant): that is unknown size too.
-  const allowed = await db.query<{ c: boolean }>('SELECT has_table_privilege($1, \'SELECT\') AS c', ['public.group_members']);
-  if (allowed.rows[0]?.c !== true) return null;
-  const cols = await db.query<{ c: string }>(
-    `SELECT column_name AS c FROM information_schema.columns
-      WHERE table_name = 'group_members' AND column_name IN ('group_jid', 'jid')`);
-  const jidCol = cols.rows.some(r => r.c === 'group_jid') ? 'group_jid' : 'jid';
   const r = await db.query<{ n: number }>(
-    `SELECT count(*)::int AS n FROM group_members WHERE session_id = $1 AND ${jidCol} = $2`, [sessionId, jid]);
-  return r.rows[0] ? Number(r.rows[0].n) : null;
+    `SELECT count(*)::int AS n FROM group_members
+      WHERE session_id = $1 AND group_jid = $2 AND left_at IS NULL`, [sessionId, jid]);
+  const n = r.rows[0] ? Number(r.rows[0].n) : 0;
+  return n > 0 ? n : null;
 }
 
 /** Pending autopilot sends only (send_details.sent_by = 'autopilot'); the agent's approved sends stay. */
