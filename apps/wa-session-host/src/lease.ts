@@ -1,4 +1,4 @@
-// The single-owner lock (plan 4.3): Redis key `wa:lock:<sessionId>`, value = owner id, set only if
+﻿// The single-owner lock (plan 4.3): Redis key `wa:lock:<sessionId>`, value = owner id, set only if
 // absent (SET NX PX ttlMs) and renewed with an atomic compare-and-PEXPIRE. Two hosts holding one
 // session makes WhatsApp kick one off with code 440, so losing the lease closes the socket.
 import type { createClient } from 'redis';
@@ -23,7 +23,7 @@ const RELEASE = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call
 export class Lease {
   readonly key: string;
   private readonly redis: RedisClient;
-  private readonly owner: string;
+  private readonly ownerId: string;
   private readonly ttlMs: number;
   private readonly renewEveryMs: number;
   private readonly onLost: (reason: 'stolen' | 'renew_failed') => void;
@@ -34,7 +34,7 @@ export class Lease {
 
   constructor(o: LeaseOptions) {
     this.redis = o.redis;
-    this.owner = o.owner;
+    this.ownerId = o.owner;
     this.key = `wa:lock:${o.sessionId}`;
     this.ttlMs = o.ttlMs ?? 60_000;
     this.renewEveryMs = o.renewEveryMs ?? 20_000;
@@ -45,6 +45,11 @@ export class Lease {
     return this._held;
   }
 
+  /** The value this lease writes into the lock; a reader compares it to know who owns the session. */
+  get owner(): string {
+    return this.ownerId;
+  }
+
   /** Takes the lease; true also when we already hold it (TTL refreshed). */
   async acquire(): Promise<boolean> {
     if (this._held) {
@@ -53,7 +58,7 @@ export class Lease {
       if (!ok) return false;
       return true;
     }
-    const ok = await this.redis.set(this.key, this.owner, { NX: true, PX: this.ttlMs });
+    const ok = await this.redis.set(this.key, this.ownerId, { NX: true, PX: this.ttlMs });
     if (ok === null) {
       this._held = false;
       return false;
@@ -61,6 +66,22 @@ export class Lease {
     this._held = true;
     this.lostNotified = false;
     return true;
+  }
+
+  /**
+   * Checks one renewal now (the start of a host tick): a renewal that fails reports the loss through
+   * onLost at once, so the socket is closed without waiting for the timer. True while still ours.
+   */
+  async check(): Promise<boolean> {
+    if (!this._held) return false;
+    try {
+      const ok = await this.renew();
+      if (!ok) this.lose('stolen');
+      return ok;
+    } catch {
+      this.lose('renew_failed');
+      return false;
+    }
   }
 
   /** Begins renewing the lease on a timer (unref'd so it never keeps the process alive). */
@@ -76,7 +97,7 @@ export class Lease {
     this.stopTimer();
     this._held = false;
     try {
-      await this.redis.eval(RELEASE, { keys: [this.key], arguments: [this.owner] });
+      await this.redis.eval(RELEASE, { keys: [this.key], arguments: [this.ownerId] });
     } catch {
       // Redis down: the key expires on its own.
     }
@@ -105,7 +126,7 @@ export class Lease {
 
   /** Atomic compare-and-PEXPIRE; false when the key is missing or held by another owner. */
   private async renew(): Promise<boolean> {
-    const r = await this.redis.eval(RENEW, { keys: [this.key], arguments: [this.owner, String(this.ttlMs)] });
+    const r = await this.redis.eval(RENEW, { keys: [this.key], arguments: [this.ownerId, String(this.ttlMs)] });
     return typeof r === 'number' && r > 0;
   }
 
