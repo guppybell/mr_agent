@@ -1,44 +1,24 @@
-# S6 Meta Cloud API: session notes (PARTIAL, stopped at the usage limit, 2026-11-29)
-
-Branch: `claude/infallible-golick-f5dbe0`. Package: `packages/meta-adapter`. Migration: `packages/db/migrations/600_meta.sql`.
-
-## Built and verified
-| File | Who | Tests |
-|---|---|---|
-| `src/types.ts` | lead | contract for the whole package (Graph v27.0, error codes, CloudEvent, switch types) |
-| `src/signature.ts` | lead | `test/signature.test.ts` 8/8 pass |
-| `test/fixtures/*.json` (20) + `_generate.mjs` | lead | webhook and Graph shapes checked against Meta's docs on 2026-11-29 |
-| `src/map.ts` | worker | `test/map.test.ts` 18/18 pass |
-| `src/graph-client.ts` | worker | `test/graph-client.test.ts` 14/14 pass |
-| `600_meta.sql`, `src/store.ts` | lead | **not yet tested** (written, committed) |
-
-## Still running when the session stopped (workers merge themselves if their check passes)
-- `src/switch-machine.ts` against `test/switch-machine.test.ts`.
-- `src/window.ts` + `src/rate-limit.ts` against `test/window.test.ts`.
-Check `git log` for "Merge do" commits. Risk: `store.ts` imports `./switch-machine`, so the window worker's merge check fails if it lands before the switch machine; then rerun it.
-
-## Not done yet
-1. `src/embedded-signup.ts` (exchange code, subscribe app, contacts sync, then history sync, each once; verify number).
-2. `src/adapter.ts`: `CloudApiAdapter implements ChannelAdapter` (window check before send, rate limiter, typing needs the last inbound wamid, groups/delete/pairing/logout throw `CapabilityError`).
-3. `src/webhook-plugin.ts` (lead must write): plain Fastify plugin, NOT wrapped in fastify-plugin (so the prefix and raw-body parser stay scoped). GET hub.challenge check; POST raw buffer, `verifySignature`, 401 on bad, `splitWebhook`, `ownersOfChange`, `storeChange`, callback, 200. Drop the `fastify-plugin` dependency.
-4. Processor: load event, `mapChange`, hand events on, `markProcessed`.
-5. DB test for store + RLS (also run `packages/db/test/rls.test.ts`), dual-channel tests T1-T8 on fakes, `src/index.ts`.
-
-## How to run
-`pnpm install`, then `node scripts/check.mjs --tsc=packages/meta-adapter packages/meta-adapter/test/<file>.test.ts`. Type check covers `src` only.
-
+# S6 Meta Cloud API: notes (2026-11-30). Branch claude/infallible-golick-f5dbe0
+## Done (packages/meta-adapter, migration 600_meta.sql)
+Signature check, webhook mapping, Graph client, switch state machine, 24h window, 20/s limiter, store,
+webhook plugin + processor, Embedded Signup steps (2 review bugs fixed: assumed checklist; code-less 400 counted as synced),
+CloudApiAdapter, index.ts, dual-channel tests T1-T8 (on fakes).
+## Test result
+`node scripts/check.mjs --tsc=packages/meta-adapter packages/meta-adapter/test packages/db/test/rls.test.ts`: 172/172 pass, tsc (src) clean.
+## Not done
+- Job F: dedicated store/RLS tests (failed twice). Webhook tests use the store, and rls.test.ts passes; the SECURITY DEFINER lookups,
+  append-only channel_switches and concurrent applySwitchEvent have no dedicated tests. Needs a fix job.
 ## Faked
-No real Meta calls: Graph uses an injected `fetch`; webhooks come from fixtures.
-
+No real Meta calls (fake fetch/GraphApi, fixtures). T1-T8 do not replace real-number tests.
 ## Open issues
-- Token exchange and `subscribed_apps` shapes come from the standard Graph calls; not re-read in Meta's docs this session.
-- Typing indicator body (`typing_indicator: {type:'text'}`) not confirmed in the docs.
-- Media-asset history webhooks reuse the placeholder's id, so pipeline dedupe may drop the media; needs a rule.
-- `cloud_webhook_events.payload` holds message text in plain jsonb (RLS plus disk encryption only). Needs a retention rule.
-- The SECURITY DEFINER owner lookups only bypass forced RLS if the function owner is a superuser or has BYPASSRLS. That is the same as `accounts_with_due_work`.
-
+- processEvent takes no lock: two processors could run the same event twice.
+- Embedded Signup progress holds the short-lived signup code until exchange: persist encrypted or not at all.
+- Token exchange, subscribed_apps and typing-indicator shapes not confirmed in Meta's docs.
+- Media-asset history webhooks reuse the placeholder id: pipeline dedupe may drop the media.
+- cloud_webhook_events.payload holds message text (RLS + disk encryption only); needs retention rule.
+- Owner lookups need a function owner that bypasses forced RLS (same as accounts_with_due_work).
 ## Contract requests
-1. `queues.ts`: add `metaWebhook: 'meta-webhook'`, payload `{ accountId, eventId }`, jobId `meta-<eventId>`.
-2. `config.ts` ENV: add `META_VERIFY_TOKEN`, `META_APP_ID`.
-3. `engine.ts`: cloud-only events (account_update, history_declined, contact_sync, unsupported_notice, send_failed, sent) are in `CloudOnlyEvent` locally. Add them to `EngineEvent`, or give them a side channel.
-4. Contacts with a hidden phone number use the jid `<BSUID>@bsuid`; the pipeline must accept it.
+1. queues.ts: `metaWebhook: 'meta-webhook'`, `{accountId,eventId}`, jobId `meta-<eventId>`.
+2. config.ts ENV: META_VERIFY_TOKEN, META_APP_ID.
+3. engine.ts: take CloudOnlyEvent into EngineEvent, or keep the adapter's onCloud() side channel.
+4. Pipeline must accept `<BSUID>@bsuid` chat jids.
