@@ -1,6 +1,8 @@
 node_modules/
 dist/
 .env
+# Service output dev-all writes: logs/<service>.log (git-ignored)
+logs/
 # WhatsApp session credentials and captured test data: never commit
 apps/wa-connector/.wa-auth/
 apps/wa-connector/data/
