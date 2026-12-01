@@ -46,6 +46,15 @@ const projects = tscArg !== undefined
   ? tscArg.slice(6).split(',').filter(Boolean)
   : ['packages/core', 'packages/db', 'packages/shared'];
 
+// Vitest treats positional paths as filters, so a path matching nothing is silently ignored and
+// the run passes without it. Every named test path must exist (file or folder, relative to the
+// root) or the check is invalid: report each one and stop before running anything.
+const missing = tests.filter((t) => !existsSync(resolve(root, t)));
+if (missing.length) {
+  for (const t of missing) console.error(`check: test path not found: ${t}`);
+  process.exit(1);
+}
+
 const run = (a) => spawnSync(process.execPath, a, { cwd: root, stdio: 'inherit', windowsHide: true }).status ?? 1;
 let code = tests.length ? run([join(nm, 'vitest/vitest.mjs'), 'run', ...tests]) : 0;
 for (const p of projects.filter(p => existsSync(join(root, p, 'tsconfig.json')))) {
