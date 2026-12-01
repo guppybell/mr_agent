@@ -7,8 +7,8 @@
     ".": "./src/lib/api.ts"
   },
   "scripts": {
-    "dev": "next dev -p 3000",
-    "dev:mock": "cross-env NEXT_PUBLIC_API_URL=http://localhost:4001 next dev -p 3000",
+    "dev": "next dev --turbopack -p 3000",
+    "dev:mock": "cross-env NEXT_PUBLIC_API_URL=http://localhost:4001 next dev --turbopack -p 3000",
     "mock": "tsx mock/server.ts",
     "build": "next build",
     "start": "next start -p 3000",
