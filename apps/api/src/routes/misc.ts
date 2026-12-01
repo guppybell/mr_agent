@@ -2,13 +2,13 @@
 // Rules (plan 8.4, S4 import/library, CONTRACTS rules 6/7): every database call runs inside
 // tenant(deps, req, fn); the account id comes only from authOf(req); anything not visible to the
 // tenant answers 404; uploads are limited per account and never stored truncated.
-import { randomUUID } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import { BUCKETS, QUEUES, type UiEventEnvelope } from '@mr-agent/shared';
+import type { UiEventEnvelope } from '@mr-agent/shared';
 import { DEFAULT_LIMITS, type ApiDeps } from '../deps';
 import { tenant, HttpError } from '../app';
 import { authOf, limitAction } from '../auth/plugin';
 import { listUiEvents } from '../../../../packages/db/src/ui-events';
+import { createExportUpload, createLibraryDoc, enqueueUploadJob, type UploadKind } from './uploads';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const UPLOADS_PER_MINUTE = 10;
@@ -23,8 +23,6 @@ interface MultipartRequest {
   file(opts?: { throwFileSizeLimit?: boolean }): Promise<FilePart | undefined>;
 }
 type UploadReq = FastifyRequest & MultipartRequest;
-
-type UploadKind = 'library' | 'exports';
 
 /** Accepted extensions per upload route. */
 const UPLOAD_EXTS: Record<UploadKind, readonly string[]> = {
@@ -194,17 +192,15 @@ async function upload(deps: ApiDeps, req: UploadReq, reply: FastifyReply, kind: 
   }
   const truncated = (part as unknown as { file?: { truncated?: boolean } }).file?.truncated === true;
   if (truncated || body.length > maxBytes) throw new HttpError(413, 'too_large', 'file too large');
-  if (!accepted(kind, part.filename ?? '', body)) throw new HttpError(400, 'invalid_file', 'unsupported file');
+  const fileName = part.filename ?? '';
+  if (!accepted(kind, fileName, body)) throw new HttpError(400, 'invalid_file', 'unsupported file');
 
-  const id = randomUUID();
-  const bucket = kind === 'library' ? BUCKETS.library : BUCKETS.exports;
-  const contentType = CONTENT_TYPES[extensionOf(part.filename)] ?? 'application/octet-stream';
-  await deps.blobs.put(bucket, `${accountId}/${id}`, body, contentType);
-  if (kind === 'library') {
-    await deps.queues.add(QUEUES.libraryParse, { accountId, docId: id }, 'doc-' + id);
-    return { docId: id };
-  }
-  await deps.queues.add(QUEUES.exportImport, { accountId, exportId: id }, 'export-' + id);
-  return { exportId: id };
+  const mime = CONTENT_TYPES[extensionOf(fileName)] ?? 'application/octet-stream';
+  // Creates the library_docs / exports row inside withTenant and stores the file under
+  // '<accountId>/<id>' (BACKEND-REMAINING 0.9). The job is queued only after that committed (2.2).
+  const input = { accountId, fileName, mime, bytes: body };
+  const made = kind === 'library' ? await createLibraryDoc(deps, input) : await createExportUpload(deps, input);
+  await enqueueUploadJob(deps, kind, made.id, accountId);
+  return kind === 'library' ? { docId: made.id } : { exportId: made.id };
 }
 
