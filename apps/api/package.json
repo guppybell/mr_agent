@@ -16,6 +16,7 @@
     "@fastify/multipart": "^10.1.9",
     "@mr-agent/core": "workspace:*",
     "@mr-agent/db": "workspace:*",
+    "@mr-agent/meta-adapter": "workspace:*",
     "@mr-agent/shared": "workspace:*",
     "@simplewebauthn/server": "^14.1.0",
     "@socket.io/redis-streams-adapter": "^0.3.1",
