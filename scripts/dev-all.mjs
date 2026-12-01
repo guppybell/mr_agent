@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // One command that starts the whole local stack (docs/RUNNING.md): checks the Docker services, applies
-// the migrations, creates the demo account/user/session (fake engine, 30 days past linking so the send
-// guard's warm-up allows sends), then starts every process as a child with windowsHide: true and prints
-// one line per service the moment it answers.
+// the migrations, deletes the previous run's demo account and creates a fresh one (fake engine, 30 days
+// past linking so the send guard's warm-up allows sends), then starts every process as a child with
+// windowsHide: true and prints one line per service the moment it answers.
 //
 // Usage: node scripts/dev-all.mjs        (Ctrl+C stops every child; a child that exits stops the rest)
 //
@@ -11,16 +11,18 @@
 // (scripts/smoke.mjs prints the tail of logs/api.log when a step fails); logs/ is git-ignored and the log
 // lines hold the same text the console shows (the demo TOTP secret and the dev secrets never appear there).
 // The secrets and the demo TOTP secret are stored in the local database meta table (demo_session) so
-// scripts/smoke.mjs can sign in while this stack runs; they are dev-only values. The TOTP secret is sealed
-// with that run's LOCAL_MASTER_KEY: a stored note sealed by an earlier run's key is re-sealed by this run's
-// dev-all (the reused user's TOTP secret is reset to a new one), so sign-in keeps working across runs.
+// scripts/smoke.mjs can sign in while this stack runs; they are dev-only values. The TOTP secret and the
+// session's sealed keys are sealed with that run's LOCAL_MASTER_KEY, which is a new random key every run:
+// rows sealed by an earlier run's key cannot be opened by this one, so dev-all deletes the previous demo
+// account and everything belonging to it (every tenant table cascades from accounts) and creates it
+// again from scratch. Nothing sealed by an older key survives a start.
 //
 // Plain Node ESM, no dependencies beyond the workspace (pg) and the installed tsx/next.
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync, appendFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync, appendFileSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { createServer } from 'node:net';
 
 
@@ -193,19 +195,18 @@ export function totp(secretB32, now = Date.now()) {
   return String(n % 1_000_000).padStart(6, '0');
 }
 
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-/** The local TOTP secret (raw bytes) from a meta.demo_session note, or null when absent/corrupt. */
-function storedTotpSecret(note) {
-  if (!note || typeof note.totpSecret !== 'string') return null;
-  const secret = Buffer.from(note.totpSecret, 'base64');
-  return secret.length === 20 ? secret : null;
-}
-
 /**
- * Creates the demo account, user and wa_session if the user does not exist yet, and remembers the TOTP
- * secret in the local database (meta.demo_session) for scripts/smoke.mjs. The session is marked
- * connected, privacy_done = true and linked 30 days ago, so the send guard's warm-up allows sends.
+ * Deletes the previous demo account and everything belonging to it, then creates the demo account, user
+ * and wa_session and remembers the TOTP secret in the local database (meta.demo_session) for
+ * scripts/smoke.mjs. The session is marked connected, privacy_done = true and linked 30 days ago, so the
+ * send guard's warm-up allows sends.
+ *
+ * Why delete first: LOCAL_MASTER_KEY is a new random key every run, while the rows of an earlier run stay
+ * in the local database sealed with that earlier key (the user_mfa TOTP secret, tenant_keys, wa_auth_creds,
+ * wa_signal_keys, ...). The API can never open those rows again, so the old account must not be reused.
+ * Every tenant table cascades from accounts(id) (FORCE ROW LEVEL SECURITY, which the owner connection this
+ * script already uses for seeding bypasses), so one DELETE takes the whole account down. Runs in a
+ * transaction: a later failure leaves the old account in place instead of a half-deleted one.
  * Returns ids only.
  */
 export async function ensureDemo(env, secrets, { email = DEMO_EMAIL, accountName = DEMO_ACCOUNT } = {}) {
@@ -213,82 +214,47 @@ export async function ensureDemo(env, secrets, { email = DEMO_EMAIL, accountName
   try {
     // A dev-only note table in the local database (not a file in the repo); values are local secrets.
     await c.query(`CREATE TABLE IF NOT EXISTS meta (key text PRIMARY KEY, value jsonb NOT NULL)`);
-    const found = await c.query('SELECT value FROM meta WHERE key = $1', ['demo_session']);
-    const note = found.rows[0]?.value ?? null;
-    const user = note && UUID.test(note.userId ?? '') && UUID.test(note.accountId ?? '') && note.email === email
-      ? { user_id: note.userId, account_id: note.accountId }
-      // A shared local database may already have the demo user from an earlier run (ids only).
-      : (await c.query('SELECT user_id, account_id FROM auth_find_user($1)', [email])).rows[0] ?? null;
+    await c.query('BEGIN');
+    try {
+      const old = (await c.query('SELECT user_id, account_id FROM auth_find_user($1)', [email])).rows[0] ?? null;
+      if (old) {
+        await c.query('DELETE FROM accounts WHERE id = $1', [old.account_id]);
+        out(`  ok  removed the previous demo account ${old.account_id} (sealed by an earlier run's key)`);
+      }
+      await c.query(`DELETE FROM meta WHERE key = 'demo_session'`);
 
-    if (user) {
-      // The account exists (an earlier run): reuse its TOTP secret, refresh the session facts.
-      const saved = note && note.userId === user.user_id ? note : null;
-      await c.query(`UPDATE wa_sessions SET state = 'connected', engine = 'fake', privacy_done = true,
-                       linked_at = now() - interval '30 days', last_inbound_at = now()
-                     WHERE account_id = $1`, [user.account_id]);
-      if (!saved) throw new Error('the demo user exists but its TOTP secret is not in meta.demo_session; delete it or use another email');
       await registerTsx();
-      return { ...(await resealDemo(c, saved, user.account_id, secrets)), created: false };
+      const { createAccountWithUser } = await import(toFileUrl(join(ROOT, 'apps', 'api', 'src', 'auth', 'service.ts')));
+      // The master key that seals the TOTP secret (secrets.LOCAL_MASTER_KEY, the API's value this run).
+      const master = Buffer.from(secrets.LOCAL_MASTER_KEY, 'hex');
+      // createAccountWithUser runs as app_user (RLS) in production; this owner connection acts as that role
+      // for one connection checkout. It sends BEGIN/COMMIT itself, which postgres turns into a SAVEPOINT
+      // inside this script's transaction, so the delete and the create commit or roll back together.
+      const asApp = {
+        async connect() {
+          await c.query('SET LOCAL ROLE app_user');
+          return { query: (sql, params) => c.query(sql, params), release: () => undefined };
+        },
+      };
+      const made = await createAccountWithUser(asApp, master, { accountName, email, name: 'Demo Agent' });
+      await c.query(`INSERT INTO wa_sessions (account_id, phone, state, engine, privacy_done, linked_at, last_inbound_at)
+                     VALUES ($1, NULL, 'connected', 'fake', true, now() - interval '30 days', now())`, [made.accountId]);
+      const demo = {
+        email, accountId: made.accountId, userId: made.userId, sessionId: null,
+        totpSecret: made.totpSecret.toString('base64'),
+      };
+      demo.sessionId = (await c.query('SELECT id FROM wa_sessions WHERE account_id = $1 ORDER BY created_at LIMIT 1', [made.accountId])).rows[0].id;
+      await c.query(`INSERT INTO meta (key, value) VALUES ('demo_session', $1)
+                     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`, [JSON.stringify(demo)]);
+      await c.query('COMMIT');
+      return { ...demo, created: true };
+    } catch (e) {
+      await c.query('ROLLBACK');
+      throw e;
     }
-
-    await registerTsx();
-    const { createAccountWithUser } = await import(toFileUrl(join(ROOT, 'apps', 'api', 'src', 'auth', 'service.ts')));
-    // The master key that seals the TOTP secret (secrets.LOCAL_MASTER_KEY, the API's value this run).
-    const master = Buffer.from(secrets.LOCAL_MASTER_KEY, 'hex');
-    // createAccountWithUser runs as app_user (RLS) in production; this owner connection acts as that role.
-    const asApp = {
-      async connect() {
-        await c.query('BEGIN');
-        await c.query('SET LOCAL ROLE app_user');   // transaction-scoped: ended by withTenant's COMMIT/ROLLBACK
-        return { query: (sql, params) => c.query(sql, params), release: () => undefined };
-      },
-    };
-    const made = await createAccountWithUser(asApp, master, { accountName, email, name: 'Demo Agent' });
-    await c.query(`INSERT INTO wa_sessions (account_id, phone, state, engine, privacy_done, linked_at, last_inbound_at)
-                   VALUES ($1, NULL, 'connected', 'fake', true, now() - interval '30 days', now())`, [made.accountId]);
-    const demo = {
-      email, accountId: made.accountId, userId: made.userId, sessionId: null,
-      totpSecret: made.totpSecret.toString('base64'),
-    };
-    demo.sessionId = (await c.query('SELECT id FROM wa_sessions WHERE account_id = $1 ORDER BY created_at LIMIT 1', [made.accountId])).rows[0].id;
-    await c.query(`INSERT INTO meta (key, value) VALUES ('demo_session', $1)
-                   ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`, [JSON.stringify(demo)]);
-    return { ...demo, created: true };
   } finally {
     await c.end();
   }
-}
-
-/**
- * An earlier run's demo note: the API opens the sealed TOTP secret with THIS run's LOCAL_MASTER_KEY (a new
- * random key every run), so a secret sealed by another run's key cannot be opened and /v1/auth/verify
- * answers 500. The note's secret is kept when it opens with this run's key; otherwise the user's
- * authenticator-app secret is reset to a new one and the note re-sealed and saved. Ids and email are kept.
- */
-async function resealDemo(c, note, accountId, secrets) {
-  const { openSecret, sealSecret } = await import(toFileUrl(join(ROOT, 'apps', 'api', 'src', 'auth', 'crypto.ts')));
-  const { newTotpSecret } = await import(toFileUrl(join(ROOT, 'apps', 'api', 'src', 'auth', 'totp.ts')));
-  const master = Buffer.from(secrets.LOCAL_MASTER_KEY, 'hex');
-  const aad = `${accountId}:${note.userId}`;
-  const row = (await c.query('SELECT totp_secret_enc FROM user_mfa WHERE user_id = $1', [note.userId])).rows[0];
-  if (!row) throw new Error('the demo user has no authenticator-app secret (user_mfa row); delete it or use another email');
-  const stored = storedTotpSecret(note);
-  if (stored) {
-    try {
-      const opened = openSecret(master, 'user_mfa', aad, row.totp_secret_enc);
-      const same = opened.length === stored.length && opened.equals(stored);
-      opened.fill(0);
-      if (same) return note;   // this run's key already opens it: nothing to change (another dev-all started first)
-    } catch { /* sealed by another run's key: reset below */ }
-  }
-  const secret = newTotpSecret();
-  await c.query('UPDATE user_mfa SET totp_secret_enc = $2, last_step = 0, failed_count = 0, locked_until = NULL WHERE user_id = $1',
-    [note.userId, sealSecret(master, 'user_mfa', aad, secret)]);
-  const fresh = { ...note, accountId, totpSecret: secret.toString('base64') };
-  secret.fill(0);
-  await c.query(`INSERT INTO meta (key, value) VALUES ('demo_session', $1)
-                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`, [JSON.stringify(fresh)]);
-  return fresh;
 }
 
 // ---------------------------------------------------------------- readiness
@@ -351,8 +317,41 @@ async function startDocStub(url) {
   return server;
 }
 
-/** A free control port for the session host (PORTS.sessionHostBase first). */
-async function pickControlPort() {
+/**
+ * The installed next package re-exported through a directory of junctions under logs/ (git-ignored, no
+ * .pnpm in the path). next 15.5's dev server mis-resolves its own client entries when its real path is the
+ * pnpm store ('./C:/.../next/dist/client/next-dev.js'), which leaves every page at 500 with ENOENT
+ * .next/fallback-build-manifest.json. Nothing of size is copied: each directory of the package is a junction
+ * to the installed directory and only the top-level files are copied (they are a few MB). The directory is
+ * rebuilt on every start, so a next upgrade is picked up.
+ */
+function localNextPackage() {
+  const nextDir = dirname(resolve(join(ROOT, 'apps', 'web', 'node_modules', 'next', 'package.json')));
+  const home = join(LOG_DIR, 'next-local');
+  rmSync(home, { recursive: true, force: true });
+  mkdirSync(home, { recursive: true });
+  let entries;
+  try {
+    entries = readdirSync(nextDir);
+  } catch {
+    throw new Error(`cannot read the installed next package at ${nextDir}`);
+  }
+  for (const name of entries) {
+    const link = join(home, name);
+    const target = join(nextDir, name);
+    // Directories become junctions; files are copied (they are a few MB and a junction to a file is not
+    // readable on every Windows setup). The directory is rebuilt on every start, so a new version is picked up.
+    try {
+      if (statSync(target).isDirectory()) symlinkSync(target, link, 'junction');
+      else copyFileSync(target, link);
+    } catch (e) {
+      throw new Error(`cannot expose the installed next package (${name}): ${e.message}`);
+    }
+  }
+  return home;
+}
+
+/** A free control port for the session host (PORTS.sessionHostBase first). */async function pickControlPort() {
   for (let p = 4300; p < 4310; p++) if (await portFree(p)) return p;
   throw new Error('no free control port between 4300 and 4309');
 }
@@ -454,18 +453,23 @@ async function startStack({ demo, secrets = generatedSecrets(), env = readEnvExa
   // consumers and the claim loop run; the API, session host and web answer an HTTP probe below.
   launch('api', tsxArgs('apps/api/src/main.ts'), base, () => false);
   launch('workers', tsxArgs('apps/workers/src/main.ts'), base, l => WORKERS_READY.test(l));
-  launch('brain', tsxArgs('apps/brain/src/main.ts'), { ...base, BRAIN_FAKE: '1' }, l => l.includes('brain.ready'));
+  launch('brain', tsxArgs('apps/brain/src/main.ts'), { ...base, BRAIN_FAKE: '1', BRAIN_FAKE_MODEL: '1' }, l => l.includes('brain.ready'));
   launch('session-host', tsxArgs('apps/wa-session-host/src/main.ts'), hostEnv, () => false);
 
-  // The web app runs from apps/web (its own next binary), so it reads that package's config;
-  // PORTS.web = 3000 and NEXT_PUBLIC_API_URL = the API from baseEnv. `next dev` writes its build output to
-  // NEXT_DIST_DIR: each run gets its own directory under logs/ (or DEV_NEXT_DIST_DIR), so two copies of this
-  // repo, or a stale .next, can never interleave build manifests and stop the page from being served.
+  // The web app runs from apps/web (its own config, PORTS.web = 3000, NEXT_PUBLIC_API_URL = the API from
+  // baseEnv). Two things make `next dev` answer 500 with ENOENT apps/web/.next/fallback-build-manifest.json:
+  // (a) a stale .next - left by another copy of this repo, an earlier next version or a run killed while
+  // compiling - and (b) the installed next living under pnpm's .pnpm store, a path next 15.5 mis-resolves on
+  // Windows (its client entries become './C:/.../next/dist/client/next-dev.js'), so the compile never finishes.
+  // So .next is deleted before every start, and next is loaded through a small package of junctions in
+  // logs/next-local (no .pnpm in the path, nothing copied).
   need('apps/web/node_modules/next/dist/bin/next');
-  const nextDist = resolve(process.env.DEV_NEXT_DIST_DIR || join(LOG_DIR, `next-${process.pid}`));
-  launch('web', [join(ROOT, 'apps', 'web', 'node_modules', 'next', 'dist', 'bin', 'next'), 'dev', '-p', '3000'],
-    { ...base, NEXT_PUBLIC_API_URL: 'http://localhost:4000', NEXT_DIST_DIR: nextDist }, l => /Ready in|started server/i.test(l), {
-    cwd: join(ROOT, 'apps', 'web'),
+  const webDir = join(ROOT, 'apps', 'web');
+  const nextRoot = localNextPackage();
+  rmSync(join(webDir, '.next'), { recursive: true, force: true });
+  launch('web', [join(nextRoot, 'dist', 'bin', 'next'), 'dev', '-p', '3000'],
+    { ...base, NEXT_PUBLIC_API_URL: 'http://localhost:4000' }, l => /Ready in|started server/i.test(l), {
+    cwd: webDir,
   });
 
   // One line per service once it answers on its port.
@@ -500,8 +504,8 @@ async function startStack({ demo, secrets = generatedSecrets(), env = readEnvExa
 export const DEMO_EMAIL_EXPORT = DEMO_EMAIL;
 
 async function main() {
-  const { demo, created, secrets, env } = await demoAccount();
-  out(`  ok  demo account ${demo.email} (${created ? 'created' : 'existing'}), session ${demo.sessionId} connected, privacy done, linked 30 days ago`);
+  const { demo, secrets, env } = await demoAccount();
+  out(`  ok  demo account ${demo.email} created for this run's key, session ${demo.sessionId} connected, privacy done, linked 30 days ago`);
   const stack = await startStack({ demo, secrets, env });
   out('');
   out('dev-all: api http://localhost:4000 web http://localhost:3000 brain http://127.0.0.1:4100 session-host :' + hostPort + ' (service logs in logs/)');

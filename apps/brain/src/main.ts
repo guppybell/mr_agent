@@ -8,7 +8,9 @@
 //   or incomplete module fails clearly at startup with no draft requests served - and no send is ever made.
 // - the promise-due queue (REDIS_URL, plan 8.2 step 7) via createPromiseQueue from ./promise-queue: required
 //   outside fake mode; closed with the service. In fake mode it is a no-op (no Redis, no network).
-// - a fake mode for local smoke tests (BRAIN_FAKE=1): a model client that refuses every call, no network.
+// - a fake mode for local smoke tests (BRAIN_FAKE=1): a model client that refuses every call, no network;
+//   a local fake model (BRAIN_FAKE_MODEL=1, used by scripts/dev-all.mjs next to BRAIN_FAKE=1) answers like
+//   the real models without network or spend, so the local stack produces drafts (see fakeModel below).
 //
 // Logs carry ids and codes only (CONTRACTS 1.7): never message text, phone numbers, tokens or error messages.
 
@@ -98,6 +100,20 @@ async function draftReplyWith(pool: import('pg').Pool, req: DraftRequest, parts:
 }
 
 /**
+ * Local scripts/dev-all.mjs only (BRAIN_FAKE_MODEL=1): the fake model client from @mr-agent/brain, scripted
+ * exactly as a healthy provider would answer - no network, no spend. Every call is still logged with ids and
+ * purposes only. Without it the fake mode refuses every call, so the local stack would never show a draft.
+ */
+function fakeModel(brain: typeof import('@mr-agent/brain')): ModelClient {
+  return brain.fakeModel({
+    needed: brain.neededReply(),
+    draft: brain.modelReply('Sure, let me confirm and come back to you shortly.'),
+    draft_hard: brain.modelReply('Sure, let me confirm and come back to you shortly.'),
+    classify: brain.categoryReply('routine'),
+  });
+}
+
+/**
  * Builds and starts the whole service. Throws StartupError with a code when the environment or the
  * dependencies are not ready: nothing listens, nothing sends.
  */
@@ -131,7 +147,9 @@ export async function startBrain(deps: MainDeps): Promise<BrainApp> {
   // 5. The brain pipeline and the model client (real settings from the environment; never called in tests).
   const brain = await import('@mr-agent/brain');
   const model: ModelClient = deps.model ?? (fake
-    ? { async call() { log.error('brain.fake_model_called'); throw new Error('fake model'); } }
+    ? (env.BRAIN_FAKE_MODEL === '1'
+        ? fakeModel(brain)
+        : { async call() { log.error('brain.fake_model_called'); throw new Error('fake model'); } })
     : brain.createModelClient(brain.modelConfigFromEnv(env)));
 
   const pg = (await import('pg')).default;
