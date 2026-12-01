@@ -288,6 +288,10 @@ export async function startWorkers(
   const claimer: Claimer = startClaimer({
     directUrl,
     ...(claim.pollMs !== undefined ? { pollMs: claim.pollMs } : {}),
+    // Its own application_name: the LISTEN connection must not collide with the bare 'wakeup_claimer'
+    // name in the cluster-wide pg_stat_activity view (a test asserting its own listener is gone after
+    // stop() would otherwise see this service's listener and fail when both run against one Postgres).
+    applicationName: 'workers_claim_loop',
     run: () => pollOnce({ pool, enqueue, ...(claim.process ? { process: claim.process } : {}) }),
   });
   let closing = false;
