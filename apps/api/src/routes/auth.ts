@@ -14,7 +14,8 @@ export function authRoutes(deps: ApiDeps) {
     app.setErrorHandler((err: Error, _req, reply) => {
       if (err instanceof AuthError) return sendError(reply, err.status, err.code, err.code === 'locked' ? 'too many wrong codes, try again later' : 'sign-in failed');
       if ((err as { validation?: unknown }).validation) return sendError(reply, 400, 'invalid_request', 'invalid request');
-      app.log.error({ err: { name: err.name } }, 'auth route error');
+      // The message and stack only: an auth error never carries a secret value (no email, code or token).
+      app.log.error({ err: { name: err.name, message: err.message, stack: err.stack } }, 'auth route error');
       return sendError(reply, 500, 'internal', 'internal error');
     });
 

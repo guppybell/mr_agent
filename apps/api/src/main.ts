@@ -19,6 +19,7 @@ import { SqlDraftStore } from './drafts';
 import { BullQueue, HttpInternal, S3Blobs } from './adapters';
 import type { ApiDeps } from './deps';
 import { originProblems } from './app';
+import { devInjectEnabled } from './routes/dev';
 
 const ACCESS_TTL_SEC = 15 * 60;
 const REFRESH_TTL_DAYS = 30;
@@ -81,6 +82,7 @@ export async function createRuntime(env: ApiEnv): Promise<Runtime> {
     masterKey: env.MASTER_KEY, rpId: env.WEBAUTHN_RP_ID, rpName: env.WEBAUTHN_RP_NAME, origins: env.WEB_ORIGINS,
   });
 
+  const internal = new HttpInternal({ sessionHostUrl: env.SESSION_HOST_URL, supervisorUrl: env.SUPERVISOR_URL, token: env.INTERNAL_TOKEN });
   const deps: ApiDeps = {
     pool,
     kv,
@@ -88,8 +90,10 @@ export async function createRuntime(env: ApiEnv): Promise<Runtime> {
     jwtKey: key,
     queues: queue,
     blobs,
-    internal: new HttpInternal({ sessionHostUrl: env.SESSION_HOST_URL, supervisorUrl: env.SUPERVISOR_URL, token: env.INTERNAL_TOKEN }),
+    internal,
     drafts: new SqlDraftStore(),
+    // Dev only: scripts/dev-all.mjs sets DEV_INJECT=1 so the smoke test can inject a message through the API.
+    ...(devInjectEnabled() ? { devInject: internal } : {}),
   };
 
   let closed = false;

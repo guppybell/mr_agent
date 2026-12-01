@@ -11,7 +11,7 @@
 // The demo account is dev-all's: its TOTP secret is read from the local database (meta.demo_session) and
 // the sign-in code is generated from it, so no phone or authenticator app is involved.
 import { spawn } from 'node:child_process';
-import { existsSync, readdirSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -27,6 +27,24 @@ const log = (m) => process.stdout.write(m + '\n');
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 /** An absolute file path as an ESM specifier (dynamic import on Windows needs file://). */
 const fileUrl = (p) => new URL(`file:///${resolve(p).replace(/\\/g, '/')}`).href;
+
+/** The last `n` lines of logs/<service>.log (what dev-all wrote for that service), or null when absent. */
+function logTail(service, n) {
+  const file = join(ROOT, 'logs', `${service}.log`);
+  try {
+    const lines = readFileSync(file, 'utf8').split(/\r?\n/).filter(l => l.trim().length > 0);
+    return lines.length === 0 ? null : lines.slice(-n);
+  } catch { return null; }
+}
+
+/** Prints the tail of the API's log on a failure: dev-all writes every service's output to logs/<service>.log. */
+function printApiLog() {
+  const lines = logTail('api', 40);
+  log('--- logs/api.log (last 40 lines) ---');
+  if (lines === null) log('(logs/api.log is empty or missing: was the stack started by node scripts/dev-all.mjs?)');
+  else for (const line of lines) log(line);
+  log('--- end of logs/api.log ---');
+}
 
 /** tsx's package directory from the installed packages (.pnpm holds it when the root has no copy). */
 function tsxPackage() {
@@ -100,15 +118,19 @@ async function until(fn, ms = WAIT_MS) {
 }
 
 /** Runs the steps; throws { step, detail } at the first failure. Returns the facts it checked. */
-async function run(token) {
+async function run(token, env = {}) {
   const auth = { authorization: `Bearer ${token}` };
-  const chatEncoded = encodeURIComponent(CHAT_JID);
+  // The session host's control API only takes its INTERNAL_TOKEN (service to service). The smoke is run by
+  // the person who started dev-all, which prints the dev token on stderr ([service] KEY=VALUE lines).
+  const internal = typeof env.INTERNAL_TOKEN === 'string' && env.INTERNAL_TOKEN ? { authorization: `Bearer ${env.INTERNAL_TOKEN}` } : null;
+  const hostAuth = internal ?? auth;
 
-  // 1. Inject a client message through the session host (fake engine, live event).
+  // 1. Inject a client message: the API's signed-in dev route forwards it to the session host, whose
+  // FakeEngine emits it as a live message (exactly like a socket message).
   const waId = `SMOKE-${Date.now()}`;
-  const injected = await call(`${HOST}/dev/inject`, json('POST', { chatJid: CHAT_JID, text: 'Hello, is the flat still available?', waId }, auth));
+  const injected = await call(`${API}/v1/dev/inject`, json('POST', { chatJid: CHAT_JID, text: 'Hello, is the flat still available?', waId }, auth));
   if (injected.status !== 200 || injected.body?.ok !== true) {
-    throw { step: 'inject', detail: `POST /dev/inject answered ${injected.status} ${JSON.stringify(injected.body)}` };
+    throw { step: 'inject', detail: `POST /v1/dev/inject answered ${injected.status} ${JSON.stringify(injected.body)}` };
   }
 
   // 2. The API lists the message (the chat was created by the pipeline) ...
@@ -138,9 +160,9 @@ async function run(token) {
   }
   const sentMessageId = approved.body.messageId;
 
-  // 5. The host was asked to send it (dev /dev/sent) and the message row is 'sent'.
+  // 5. The host was asked to send it (dev /dev/sent, service to service) and the message row is 'sent'.
   const sent = await until(async () => {
-    const r = await call(`${HOST}/dev/sent`, { headers: auth });
+    const r = await call(`${HOST}/dev/sent`, { headers: hostAuth });
     if (r.status !== 200) return null;
     return (r.body?.sent ?? []).find(s => s.chatJid === CHAT_JID && typeof s.text === 'string' && s.text.length > 0) ?? null;
   });
@@ -176,6 +198,15 @@ async function run(token) {
 
   return { chatId: stored.id, messageId: message.id, draftId: draft.id, sentMessageId, waMessageId: sent.waMessageId };
 }
+
+/**
+ * The session host's dev routes (POST /dev/inject, GET /dev/sent) are behind the control API, which only
+ * accepts `Authorization: Bearer <INTERNAL_TOKEN>` (service to service; the smoke process is not a service
+ * and must not hold that token). The API mounts signed-in dev proxies at POST /dev/inject and GET /dev/sent
+ * (plan 8.4, dev only) that forward the call to that account's session host with the token, so the smoke
+ * calls them through the API with its normal access token.
+ */
+const HOST_DEV = 'http://127.0.0.1:4300';
 
 /** Sign-in with the demo user's authenticator-app code (generated from its stored secret). */
 async function signIn(totpSecret) {
@@ -222,7 +253,7 @@ async function withStack() {
     const totpSecret = await demoTotp(envFromDevAll(output));
     if (!totpSecret) throw { step: 'sign-in', detail: 'the demo TOTP secret is missing (dev-all has not created the demo account?)' };
     const token = await signIn(totpSecret);
-    const facts = await run(token);
+    const facts = await run(token, envFromDevAll(output));
     stopCode = 0;
     return facts;
   } finally {
@@ -250,7 +281,9 @@ async function main() {
       const totpSecret = await demoTotp({});
       if (!totpSecret) throw { step: 'sign-in', detail: 'the demo TOTP secret is missing: run node scripts/dev-all.mjs first' };
       const token = await signIn(totpSecret);
-      facts = await run(token);
+      // A stack started elsewhere: its dev-all output (the INTERNAL_TOKEN line) is not available here, and
+      // the session host's /dev/sent is behind that token. DEV_INTERNAL_TOKEN lets the operator supply it.
+      facts = await run(token, { INTERNAL_TOKEN: process.env.DEV_INTERNAL_TOKEN ?? '' });
     }
     log(`PASS: injected, drafted, approved and sent one message (chat ${facts.chatId}, message ${facts.sentMessageId})`);
     process.exitCode = 0;
@@ -258,6 +291,7 @@ async function main() {
     const step = e && typeof e === 'object' && 'step' in e ? e.step : 'unknown';
     const detail = e && typeof e === 'object' && 'detail' in e ? e.detail : (e instanceof Error ? e.message : String(e));
     log(`FAIL at step "${step}": ${detail}`);
+    printApiLog();
     process.exitCode = 1;
   }
 }

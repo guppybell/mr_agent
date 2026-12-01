@@ -14,12 +14,23 @@ export interface BlobStore {
   put(bucket: string, key: string, body: Buffer, contentType: string): Promise<void>;
 }
 
-/** Internal HTTP to our own services (x-internal-token). */
+/**
+ * Internal HTTP to our own services (x-internal-token).
+ */
 export interface InternalClient {
   /** Session host holding the number: delete a sent message for everyone. */
   deleteForEveryone(sessionId: string, chatJid: string, waMessageId: string): Promise<void>;
   /** Supervisor: start linking a number. */
   startLink(sessionId: string, phone: string, method: 'code' | 'qr'): Promise<void>;
+}
+
+/**
+ * Dev only (DEV_INJECT=1, scripts/dev-all.mjs): hand one inbound message to a session host's FakeEngine.
+ * A separate interface, not part of InternalClient, so test doubles of the client stay unchanged; the token
+ * stays in the API (the session host's /dev/inject is service to service).
+ */
+export interface DevInjectClient {
+  devInject(sessionId: string, body: { chatJid: string; text: string; waId?: string; fromMe?: boolean }): Promise<unknown>;
 }
 
 /**
@@ -53,6 +64,8 @@ export interface ApiDeps {
   internal: InternalClient;
   drafts: DraftStore;
   meta?: MetaWebhookConfig; // META_APP_SECRET + META_VERIFY_TOKEN (webhook route)
+  /** Dev only: the client behind POST /v1/dev/inject; mounted only together with DEV_INJECT=1. */
+  devInject?: DevInjectClient;
   now?: () => Date;
   limits?: Partial<Limits>;
 }

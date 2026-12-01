@@ -196,6 +196,33 @@ export class HttpInternal implements InternalClient {
     return this.post(`${this.base(this.opts.sessionHostUrl)}/internal/delete-for-everyone`, { sessionId, chatJid, waMessageId });
   }
 
+  /** Like post(), but returns the host's JSON answer (the dev inject route echoes ids only). */
+  async devInject(sessionId: string, body: { chatJid: string; text: string; waId?: string; fromMe?: boolean }): Promise<unknown> {
+    if (!UUID.test(sessionId) || typeof body.chatJid !== 'string' || !body.chatJid || typeof body.text !== 'string') {
+      throw new Error('internal: invalid dev-inject input');
+    }
+    const url = `${this.base(this.opts.sessionHostUrl)}/dev/inject`;
+    const timeoutMs = this.opts.timeoutMs ?? INTERNAL_TIMEOUT_MS;
+    let res: Response;
+    try {
+      res = await (this.fetchImpl as unknown as typeof fetch)(url, {
+        method: 'POST',
+        // The control API checks `Authorization: Bearer <INTERNAL_TOKEN>` (x-internal-token is the API's own
+        // convention for the other services; the session host wants the bearer form).
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${this.opts.token}` },
+        body: JSON.stringify({ ...body, sessionId }),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (err) {
+      // Neither the URL nor the body is echoed (no chat jid, no message text).
+      const name = (err as { name?: string }).name === 'TimeoutError' ? 'timeout' : 'network error';
+      throw new Error(`internal request failed: ${name}`);
+    }
+    const text = await res.text().catch(() => '');
+    if (!(res.status >= 200 && res.status <= 299)) throw new Error(`internal request failed: status ${res.status}`);
+    try { return text ? JSON.parse(text) : null; } catch { return null; }
+  }
+
   startLink(sessionId: string, phone: string, method: 'code' | 'qr'): Promise<void> {
     if (!UUID.test(sessionId) || (method !== 'code' && method !== 'qr')) {
       return Promise.reject(new Error('internal: invalid link input'));

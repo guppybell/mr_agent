@@ -112,6 +112,7 @@ import { authRoutes } from './routes/auth';
 import { sessionRoutes } from './routes/sessions';
 import { chatRoutes } from './routes/chats';
 import { miscRoutes } from './routes/misc';
+import { devRoutes } from './routes/dev';
 
 /**
  * Queue for stored Meta webhook events (plan 5): QUEUES.metaWebhook when shared/queues.ts defines it,
@@ -186,6 +187,9 @@ export async function buildApp(deps: ApiDeps, opts: { logger?: boolean; webOrigi
     await signed.register(sessionRoutes(deps));
     await signed.register(chatRoutes(deps));
     await signed.register(miscRoutes(deps));
+    // Dev only (DEV_INJECT=1, set by scripts/dev-all.mjs): the smoke test injects a live message through the
+    // API, which forwards it to the account's session host with INTERNAL_TOKEN (the token never leaves here).
+    if (deps.devInject) await signed.register(devRoutes(deps, deps.devInject));
   });
   return app;
 }
