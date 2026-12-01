@@ -264,23 +264,53 @@ describe('ingest, identity and the encrypted raw copy (8.2 steps 2-3, 4.7)', () 
   });
 });
 
+/** Polls until the condition holds (timeout 15 s): the suite runs in parallel against one Postgres, Redis and S3. */
+const waitFor = async (cond: () => Promise<boolean> | boolean, ms = 15_000): Promise<void> => {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    try { if (await cond()) return; } catch { /* a poll that throws is just not there yet */ }
+    await new Promise(r => setTimeout(r, 20));
+  }
+  throw new Error('condition not reached');
+};
+
 describe('media (4.8)', () => {
-  it('downloads one-to-one live media at once into the media bucket, content-addressed', async () => {
+  // The whole suite shares one Postgres, Redis and S3: everything this test touches (its own chat and
+  // person jids, its wa id, its bytes and therefore its content hash) is unique per run.
+  it('downloads one-to-one live media at once into the media bucket, content-addressed', { timeout: 30_000 }, async () => {
+    const RUN = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+    const WA_ID = `IMG-${RUN}`;
+    // A valid E.164 local part (5-14 digits) that no other file can produce: a chat and person of its own.
+    const digits = [...Buffer.from(RUN)].map(b => b % 10).join('').slice(0, 12);
+    const JID = `971${5}${digits.padStart(11, '0').slice(0, 11)}@s.whatsapp.net`;
+    const BYTES = Buffer.from(`jpeg-bytes-${RUN}`);
+    // mediaKey(accountId, sha256Hex(BYTES), 'image/jpeg') in src/media.ts, computed here so nothing is read early.
+    const { createHash } = await import('node:crypto');
+    const KEY = `${A.accountId}/${createHash('sha256').update(BYTES).digest('hex')}.jpg`;
+
     const inbound = makeInbound(A);
-    engine.media.set('IMG-1', Buffer.from('jpeg-bytes-1'));
+    engine.media.set(WA_ID, BYTES);
     const r = await inbound.handleMessage(engine.receive({
-      waId: 'IMG-1', chatJid: PN, senderJid: PN, type: 'image', text: null,
-      media: { mimetype: 'image/jpeg', fileName: null, sizeBytes: 12, seconds: null },
+      waId: WA_ID, chatJid: JID, senderJid: JID, type: 'image', text: null,
+      media: { mimetype: 'image/jpeg', fileName: null, sizeBytes: BYTES.length, seconds: null },
     }), { source: 'live' });
     expect(r.status).toBe('inserted');
     await inbound.drainMedia();
-    const mo = await t(c => c.query<{ s3_key: string; sha256: string; mimetype: string }>(
-      'SELECT s3_key, sha256, mimetype FROM media_objects WHERE message_id = $1', [r.messageId]));
-    expect(mo.rows.length).toBe(1);
-    expect(mo.rows[0].s3_key).toBe(`${A.accountId}/${mo.rows[0].sha256}.jpg`);
+    // The download is queued behind the store: poll for its pointer (a drained chain still never waits lazily).
+    let mo: { s3_key: string; sha256: string; mimetype: string } | undefined;
+    await waitFor(async () => {
+      const q = await t(c => c.query<{ s3_key: string; sha256: string; mimetype: string }>(
+        'SELECT s3_key, sha256, mimetype FROM media_objects WHERE session_id = $1 AND message_id = $2',
+        [A.sessionId, r.messageId]));
+      mo = q.rows[0];
+      return q.rows.length === 1;
+    });
+    expect(mo!.s3_key).toBe(KEY);
+    expect(mo!.s3_key).toBe(`${A.accountId}/${mo!.sha256}.jpg`);
+    expect(mo!.mimetype).toBe('image/jpeg');
     expect(store.bucket).toBe('media');
-    const bytes = await store.get(mo.rows[0].s3_key);
-    expect(bytes.toString()).toBe('jpeg-bytes-1');
+    const bytes = await store.get(KEY);
+    expect(bytes.toString()).toBe(BYTES.toString());
   });
 
   it('never downloads group or history media until asked, then stores it', async () => {
