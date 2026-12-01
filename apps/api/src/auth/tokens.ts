@@ -11,7 +11,7 @@ const ISSUER = 'mr-agent';
 const AUDIENCE = 'mr-agent-api';
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-export interface AccessClaims { userId: string; accountId: string; familyId: string }
+export interface AccessClaims { userId: string; accountId: string; familyId: string; deviceId?: string }
 export interface TokenPair { accessToken: string; refreshToken: string; expiresIn: number }
 
 export function jwtKey(secret: string | undefined): Uint8Array {
@@ -21,7 +21,9 @@ export function jwtKey(secret: string | undefined): Uint8Array {
 
 export async function signAccess(key: Uint8Array, c: AccessClaims, ttlSec: number, now: Date): Promise<string> {
   const iat = Math.floor(now.getTime() / 1000);
-  return new SignJWT({ acc: c.accountId, fam: c.familyId })
+  const claims: Record<string, string> = { acc: c.accountId, fam: c.familyId };
+  if (c.deviceId) claims.dev = c.deviceId;   // a sign-in made from a device can be revoked per device
+  return new SignJWT(claims)
     .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
     .setSubject(c.userId).setIssuer(ISSUER).setAudience(AUDIENCE)
     .setIssuedAt(iat).setExpirationTime(iat + ttlSec)
@@ -35,10 +37,11 @@ export async function verifyAccess(key: Uint8Array, token: string | undefined, n
     const { payload } = await jwtVerify(token, key, {
       algorithms: ['HS256'], issuer: ISSUER, audience: AUDIENCE, currentDate: now,
     });
-    const userId = payload.sub, accountId = payload.acc, familyId = payload.fam;
+    const userId = payload.sub, accountId = payload.acc, familyId = payload.fam, deviceId = payload.dev;
     if (typeof userId !== 'string' || typeof accountId !== 'string' || typeof familyId !== 'string') return null;
     if (!UUID.test(userId) || !UUID.test(accountId) || !UUID.test(familyId)) return null;
-    return { userId, accountId, familyId };
+    if (deviceId !== undefined && (typeof deviceId !== 'string' || !UUID.test(deviceId))) return null;
+    return { userId, accountId, familyId, ...(deviceId ? { deviceId } : {}) };
   } catch {
     return null;
   }
@@ -68,7 +71,8 @@ export async function issueTokens(db: PoolClient, s: TokenSettings, a: { account
 }
 
 /** Rotates a refresh token. null = invalid, expired, revoked or reused (reuse revokes the family). */
-export async function rotateRefresh(pool: Pool, s: TokenSettings, token: string | undefined, now: Date = new Date()): Promise<TokenPair | null> {
+export async function rotateRefresh(pool: Pool, s: TokenSettings, token: string | undefined, now: Date = new Date(),
+  onRevoke?: (r: { accountId: string; familyId: string; deviceId: string | null }) => void): Promise<TokenPair | null> {
   if (typeof token !== 'string' || token.length < 20 || token.length > 200) return null;
   const hash = hashToken(token);
   const found = await pool.query<{ token_id: string; account_id: string }>('SELECT * FROM auth_find_refresh($1)', [hash]);
@@ -79,14 +83,16 @@ export async function rotateRefresh(pool: Pool, s: TokenSettings, token: string 
       'SELECT user_id, family_id, device_id, expires_at, used_at, revoked_at FROM refresh_tokens WHERE id = $1 FOR UPDATE', [token_id]);
     const row = r.rows[0];
     if (!row || row.revoked_at) return null;
-    if (row.used_at) {   // reuse: someone holds a copy. Stop the whole family.
+    if (row.used_at) {   // reuse: someone holds a copy. Stop the whole family (and its live sockets at once).
       await revokeFamily(db, row.family_id, now);
+      // The revoke bookkeeping must never turn this refusal into an error: the family is already revoked above.
+      try { onRevoke?.({ accountId: account_id, familyId: row.family_id, deviceId: row.device_id }); } catch { /* refusal stands */ }
       return null;
     }
     if (row.expires_at.getTime() <= now.getTime()) return null;
     await db.query('UPDATE refresh_tokens SET used_at = $2 WHERE id = $1', [token_id, now]);
     const next = await insertRefresh(db, { accountId: account_id, userId: row.user_id, familyId: row.family_id, deviceId: row.device_id }, s.refreshTtlDays, now);
-    const accessToken = await signAccess(s.key, { userId: row.user_id, accountId: account_id, familyId: row.family_id }, s.accessTtlSec, now);
+    const accessToken = await signAccess(s.key, { userId: row.user_id, accountId: account_id, familyId: row.family_id, deviceId: row.device_id ?? undefined }, s.accessTtlSec, now);
     return { accessToken, refreshToken: next.token, expiresIn: s.accessTtlSec };
   });
 }
