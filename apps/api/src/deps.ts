@@ -33,6 +33,16 @@ export interface DraftStore {
   setVerdict(db: PoolClient, draftId: string, verdict: DraftView['verdict'], sentMessageId?: string): Promise<void>;
 }
 
+/**
+ * Config for the Meta Cloud API webhook mounted at /v1/webhooks/meta (plugin from @mr-agent/meta-adapter).
+ * Both values come from META_APP_SECRET and META_VERIFY_TOKEN; an empty value fails closed (CONTRACTS 5).
+ * When this is absent the webhook route is not mounted at all.
+ */
+export interface MetaWebhookConfig {
+  appSecret: string;
+  verifyToken: string;
+}
+
 export interface ApiDeps {
   pool: Pool;               // app_user (RLS applies)
   kv: KeyValue;
@@ -42,6 +52,7 @@ export interface ApiDeps {
   blobs: BlobStore;
   internal: InternalClient;
   drafts: DraftStore;
+  meta?: MetaWebhookConfig; // META_APP_SECRET + META_VERIFY_TOKEN (webhook route)
   now?: () => Date;
   limits?: Partial<Limits>;
 }
