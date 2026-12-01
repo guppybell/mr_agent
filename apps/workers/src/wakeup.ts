@@ -10,6 +10,12 @@ import { NOTIFY } from '@mr-agent/shared';
 export interface ClaimerOptions {
   directUrl: string;
   pollMs?: number;
+  /**
+   * pg application_name of the LISTEN connection; defaults to 'wakeup_claimer'. Different surfaces must
+   * not share one name: pg_stat_activity is a cluster-wide view, so a test that checks "my claimer's
+   * backend is gone after stop()" would otherwise see the workers service's (or another test's) listener.
+   */
+  applicationName?: string;
   run: () => Promise<unknown>;
 }
 
@@ -21,6 +27,7 @@ const MAX_BACKOFF_MS = 10_000;
 
 export function startClaimer(o: ClaimerOptions): Claimer {
   const pollMs = o.pollMs ?? 1500;
+  const applicationName = o.applicationName ?? 'wakeup_claimer';
   let stopped = false;
   let client: pg.Client | null = null;
   let backoff = 250;
@@ -52,7 +59,7 @@ export function startClaimer(o: ClaimerOptions): Claimer {
   function connect(): Promise<void> {
     if (stopped || connecting) return connecting ?? Promise.resolve();
     connecting = (async () => {
-      const c = new pg.Client({ connectionString: o.directUrl, application_name: 'wakeup_claimer' });
+      const c = new pg.Client({ connectionString: o.directUrl, application_name: applicationName });
       // A dropped listener surfaces in 'error'/'end'; either way the retry below re-establishes it.
       c.on('error', () => { if (client === c) { client = null; schedule(); } });
       c.on('end', () => { if (client === c) { client = null; schedule(); } });
