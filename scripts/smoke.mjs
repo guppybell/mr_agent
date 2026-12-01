@@ -11,6 +11,7 @@
 // The demo account is dev-all's: its TOTP secret is read from the local database (meta.demo_session) and
 // the sign-in code is generated from it, so no phone or authenticator app is involved.
 import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -161,12 +162,21 @@ async function run(token, env = {}) {
   const sentMessageId = approved.body.messageId;
 
   // 5. The host was asked to send it (dev /dev/sent, service to service) and the message row is 'sent'.
+  // The last answer is kept so a failure reports the HTTP status (a 401 here means the smoke lacked the
+  // stack's INTERNAL_TOKEN, not that the send never reached the host).
+  let lastSentStatus = null;
   const sent = await until(async () => {
     const r = await call(`${HOST}/dev/sent`, { headers: hostAuth });
+    lastSentStatus = r.status;
     if (r.status !== 200) return null;
     return (r.body?.sent ?? []).find(s => s.chatJid === CHAT_JID && typeof s.text === 'string' && s.text.length > 0) ?? null;
   });
-  if (!sent) throw { step: 'host-sent', detail: `GET /dev/sent does not list the send within ${WAIT_MS / 1000} s` };
+  if (!sent) {
+    throw {
+      step: 'host-sent',
+      detail: `GET /dev/sent does not list the send within ${WAIT_MS / 1000} s (last answer: ${lastSentStatus === null ? 'no response' : `HTTP ${lastSentStatus}`}${internal ? '' : '; no INTERNAL_TOKEN for the session host'})`,
+    };
+  }
 
   const status = await until(async () => {
     const r = await call(`${API}/v1/chats/${stored.id}/messages`, { headers: auth });
@@ -236,8 +246,12 @@ async function waitForApi(ms) {
  */
 async function withStack() {
   let output = '';
+  // dev-all keeps an INTERNAL_TOKEN already in its environment (scripts/dev-all.mjs generatedSecrets), so
+  // the smoke generates it here and hands the same value to the stack and to run(). dev-all never prints
+  // secrets, so this is the only way to know the token the session host's dev routes accept. Never printed.
+  const internalToken = randomBytes(24).toString('base64url');
   const devAll = spawn(process.execPath, [join(ROOT, 'scripts', 'dev-all.mjs')],
-    { cwd: ROOT, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    { cwd: ROOT, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, INTERNAL_TOKEN: internalToken } });
   const collect = (buf) => {
     const text = buf.toString('utf8');
     output += text;
@@ -253,7 +267,7 @@ async function withStack() {
     const totpSecret = await demoTotp(envFromDevAll(output));
     if (!totpSecret) throw { step: 'sign-in', detail: 'the demo TOTP secret is missing (dev-all has not created the demo account?)' };
     const token = await signIn(totpSecret);
-    const facts = await run(token, envFromDevAll(output));
+    const facts = await run(token, { INTERNAL_TOKEN: internalToken });
     stopCode = 0;
     return facts;
   } finally {
