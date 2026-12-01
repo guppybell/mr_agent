@@ -30,6 +30,16 @@ export class ApiError extends Error {
   constructor(public status: number, public code: string, message: string) { super(message); this.name = 'ApiError'; }
 }
 
+/**
+ * Error codes the real API words differently from the web's canonical (contract/mock) spelling.
+ * The client normalizes them when building the ApiError, so every screen compares one constant
+ * (ERROR_CODES in extras.ts) no matter which backend answers.
+ */
+const CODE_ALIASES: Record<string, string> = {
+  large_group_confirmation_required: 'large_group_confirm_required',
+  too_old: 'too_late',
+};
+
 export interface TokenStore { get(): TokenPair | null; set(t: TokenPair | null): void }
 
 export function memoryTokenStore(initial: TokenPair | null = null): TokenStore {
@@ -48,6 +58,18 @@ export interface ApiOptions {
 }
 
 const NO_AUTH: RouteName[] = ['login', 'verify', 'refresh', 'health'];
+
+/** POST /v1/auth/login: the mock answers the web shape (passkeyOptions); the real API answers
+ *  WebAuthn request options under `passkey` (rp.id, excludeCredentials). Both are adapted to LoginResult. */
+interface RawLoginResult {
+  methods: Array<'code' | 'passkey'>;
+  challengeId?: string;
+  passkeyOptions?: LoginResult['passkeyOptions'];
+  passkey?: {
+    challenge?: string; rpId?: string; rp?: { id?: string }; timeout?: number;
+    excludeCredentials?: Array<{ id: string; type?: string }>;
+  } | null;
+}
 
 export class Api {
   readonly baseUrl: string;
@@ -85,7 +107,8 @@ export class Api {
     const data = text ? JSON.parse(text) : null;
     if (!res.ok) {
       const err = data?.error ?? {};
-      throw new ApiError(res.status, err.code ?? `http_${res.status}`, err.message ?? res.statusText ?? 'request failed');
+      const raw = String(err.code ?? `http_${res.status}`);
+      throw new ApiError(res.status, CODE_ALIASES[raw] ?? raw, err.message ?? res.statusText ?? 'request failed');
     }
     return data as T;
   }
@@ -114,23 +137,83 @@ export class Api {
   }
 
   // ---- auth ----
-  login(email: string) { return this.call<LoginResult>('login', { body: { email } }); }
+  /**
+   * POST /v1/auth/login. The real API answers WebAuthn request options under `passkey`; the mock
+   * already answers the web shape. Both come back as LoginResult so the sign-in screen keeps
+   * reading passkeyOptions.challenge (contract request: LoginResult belongs in @mr-agent/shared).
+   */
+  async login(email: string): Promise<LoginResult> {
+    const raw = await this.call<RawLoginResult>('login', { body: { email } });
+    if (raw.passkeyOptions || !raw.passkey?.challenge) {
+      return { methods: raw.methods, passkeyOptions: raw.passkeyOptions ?? null };
+    }
+    return {
+      methods: raw.methods,
+      passkeyOptions: {
+        challenge: raw.passkey.challenge,
+        rpId: raw.passkey.rpId ?? raw.passkey.rp?.id,
+        timeout: raw.passkey.timeout,
+        allowCredentials: (raw.passkey.excludeCredentials ?? []).map(c => ({ id: c.id, type: 'public-key' as const })),
+      },
+    };
+  }
   async verify(body: VerifyBody) { const t = await this.call<TokenPair>('verify', { body }); this.tokens.set(t); return t; }
   signOut() { this.tokens.set(null); }
   isSignedIn() { return !!this.tokens.get(); }
-  me() { return this.call<Me>('me'); }
+  /** GET /v1/me. The real route does not send role yet (contract request): default to the account
+   *  owner's role ('agent') while keeping any role the API does send. */
+  async me(): Promise<Me> {
+    const me = await this.call<Omit<Me, 'role'> & { role?: Me['role'] }>('me');
+    return { role: 'agent' as const, ...me };
+  }
 
   // ---- sessions ----
-  sessions() { return this.call<SessionView[]>('sessions'); }
+  /**
+   * Last seen sessions and chats: the real API's update routes answer only what changed, while the
+   * screens replace the whole SessionView / ChatSummary they show after an update. Each answer is
+   * merged over the last read here, so the screens keep complete objects with either backend.
+   */
+  private sessionCache = new Map<string, SessionView>();
+  private chatCache = new Map<string, ChatSummary>();
+  async sessions() {
+    const list = await this.call<SessionView[]>('sessions');
+    for (const s of list) this.sessionCache.set(s.id, s);
+    return list;
+  }
   startLink(phone: string, method: 'code' | 'qr') { return this.call<StartLinkResult>('startLink', { body: { phone, method } }); }
-  session(id: string) { return this.call<SessionView>('session', { params: { id } }); }
+  async session(id: string) {
+    const s = await this.call<SessionView>('session', { params: { id } });
+    this.sessionCache.set(s.id, s);
+    return s;
+  }
   privacy(id: string, body: { privateChatJids: string[]; aiOffChatJids: string[] }) { return this.call<{ ok: true }>('privacy', { params: { id }, body }); }
-  killSwitch(id: string, level: KillLevel) { return this.call<SessionView>('killSwitch', { params: { id }, body: { level } }); }
+  /**
+   * POST /v1/sessions/:id/kill-switch. The real route answers { sessionId, killSwitch, cancelledSends };
+   * merged over the last sessions read so the settings screen can swap the whole row.
+   */
+  async killSwitch(id: string, level: KillLevel): Promise<SessionView> {
+    const res = await this.call<Partial<SessionView> & { sessionId?: string }>('killSwitch', { params: { id }, body: { level } });
+    const merged = Object.assign({}, this.sessionCache.get(id), res, { id: res.sessionId ?? res.id ?? id }) as SessionView;
+    this.sessionCache.set(merged.id, merged);
+    return merged;
+  }
 
   // ---- chats and messages ----
-  chats(cursor?: string | null) { return this.call<Page<ChatSummary>>('chats', { query: { cursor } }); }
-  updateChat(id: string, patch: { replyMode?: 'approve' | 'autopilot'; privacy?: ChatSummary['privacy']; watched?: boolean; largeGroupConfirmed?: boolean }) {
-    return this.call<ChatSummary>('chat', { params: { id }, body: patch });
+  async chats(cursor?: string | null) {
+    const page = await this.call<Page<ChatSummary>>('chats', { query: { cursor } });
+    for (const c of page.items) this.chatCache.set(c.id, c);
+    return page;
+  }
+  /**
+   * PATCH /v1/chats/:id. The real route answers only what changed (id, sessionId, kind, privacy,
+   * watched, replyMode); the screens set the whole ChatSummary they show, so the answer is merged
+   * over the last list read (title, unread, preview, pendingDraftId, memberCount, ...).
+   */
+  async updateChat(id: string, patch: { replyMode?: 'approve' | 'autopilot'; privacy?: ChatSummary['privacy']; watched?: boolean; largeGroupConfirmed?: boolean }): Promise<ChatSummary> {
+    const updated = await this.call<Partial<ChatSummary>>('chat', { params: { id }, body: patch });
+    const merged = Object.assign({}, this.chatCache.get(id), updated, { id }) as ChatSummary;
+    this.chatCache.set(id, merged);
+    return merged;
   }
   messages(chatId: string, before?: string | null) { return this.call<Page<MessageView>>('messages', { params: { id: chatId }, query: { before } }); }
   send(chatId: string, text: string, opts: { quotedId?: string; idempotencyKey?: string } = {}) {
@@ -151,5 +234,9 @@ export class Api {
   pushSubscribe(sub: PushSubscribeBody) { return this.call<{ ok: true }>('pushSubscribe', { body: sub }); }
   settings() { return this.call<Settings>('settings'); }
   updateSettings(patch: Partial<Settings>) { return this.call<Settings>('settingsUpdate', { body: patch }); }
-  health() { return this.call<Health>('health'); }
+  /** GET /v1/health. The real route answers { ok } only (time is a contract request): stamp the check time. */
+  async health(): Promise<Health> {
+    const h = await this.call<Health>('health');
+    return h.time ? h : { ...h, time: new Date().toISOString() };
+  }
 }
