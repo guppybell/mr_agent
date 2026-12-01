@@ -62,7 +62,7 @@ export async function enqueueSend(db: PoolClient, accountId: string, i: EnqueueS
 export async function claimOutbox(db: PoolClient, sessionId: string, now: Date = new Date()): Promise<OutboxItem | null> {
   const claimed = await db.query<{ message_id: string }>(
     `UPDATE outbox
-        SET status = 'sending', not_before = $2
+        SET status = 'sending', not_before = $2, claimed_at = $2
       WHERE message_id = (
               SELECT message_id FROM outbox
                WHERE session_id = $1 AND status = 'pending' AND not_before <= $2
@@ -98,6 +98,59 @@ export async function claimOutbox(db: PoolClient, sessionId: string, now: Date =
     attempts: r.attempts,
     by: r.sent_by,
   };
+}
+
+/**
+ * Recovers sends a crashed host left 'sending' (plan 4.10, BACKEND-REMAINING 1.12): rows of this session
+ * with no claim for olderThanMs go back to 'pending' so the sender retries them. attempts are kept, so the
+ * 3-attempt limit still applies; a row that was already at its last attempt goes to 'failed' instead
+ * (same rule as markSendFailed). Returns how many rows were recovered.
+ */
+export async function recoverStuckSends(
+  db: PoolClient,
+  sessionId: string,
+  olderThanMs = 120000,
+  now = new Date(),
+): Promise<number> {
+  // RLS already scopes this to the current tenant; the session filter keeps other sessions untouched.
+  const stuck = await db.query<{ message_id: string; attempts: number; status: string }>(
+    `SELECT message_id, attempts, status
+       FROM outbox
+      WHERE session_id = $1 AND status = 'sending'
+        AND claimed_at IS NOT NULL AND claimed_at <= $2::timestamptz - make_interval(secs => $3)
+      FOR UPDATE`,
+    [sessionId, now, olderThanMs / 1000],
+  );
+
+  let recovered = 0;
+  for (const row of stuck.rows) {
+    // Last attempt already used: a retry would exceed the limit, so the send fails now.
+    if (row.attempts >= MAX_SEND_ATTEMPTS) {
+      // The status guard repeats the locked row's state so nothing else can slip through.
+      const upd = await db.query(
+        `UPDATE outbox
+            SET status = 'failed',
+                guard_result = jsonb_build_object('lastError', 'stuck_in_sending'::text)
+          WHERE message_id = $1 AND status = 'sending'`,
+        [row.message_id],
+      );
+      if (upd.rowCount === 0) continue;
+      await db.query("UPDATE messages SET status = 'failed' WHERE id = $1", [row.message_id]);
+    } else {
+      // Back to 'pending' with attempts kept; it becomes due right away so the sender retries it.
+      const upd = await db.query(
+        `UPDATE outbox
+            SET status = 'pending', not_before = $2, claimed_at = NULL
+          WHERE message_id = $1 AND status = 'sending'`,
+        [row.message_id, now],
+      );
+      if (upd.rowCount === 0) continue;
+    }
+    recovered += 1;
+  }
+
+  if (recovered !== 0) await db.query('SELECT pg_notify($1, $2)', ['outbox', sessionId]);
+  return recovered;
 }
 
 /**
