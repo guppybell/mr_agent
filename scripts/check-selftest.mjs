@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Tests how scripts/check.mjs handles test path arguments (plain node, no vitest):
 // missing paths must fail the check with a message instead of being silently ignored by
-// vitest's filter matching. Run: node scripts/check.test.mjs
+// vitest's filter matching. Run: node scripts/check-selftest.mjs
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
