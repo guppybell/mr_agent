@@ -1,5 +1,17 @@
 # What is left to build in the backend (plan, 2026-11-30)
 
+## Progress (2026-12-01)
+
+- **Merged:** all seven session branches; the restart message-loss fix (confirmed 8 runs in a row); the claim loop code; instant wake-up; fake WhatsApp mode; brain demo mode; the post-merge fixes (brain tests, API groups tables, push test paths).
+- **Running, worker plan `p-mx45f8z5`:** claim loop tests → workers start the claim loop → `scripts/dev-all.mjs` + `scripts/smoke.mjs` (the end-to-end proof).
+- **Running, worker plan `p-mx45kcu8` (19 jobs):**
+  - wave 0: contract additions;
+  - wave 1: recovery of stuck sends; closing sockets on revoke;
+  - wave 2: uploads create rows; privacy cache invalidation; Meta webhook mounted; export, library, promise, Meta and media consumers; brain hybrid search;
+  - wave 3: service role for RDS; Meta store tests and lock; sign-in hardening;
+  - screens: CORS, web app against the real API, and a usability pass that stays black and white.
+- **After both:** register the new consumers in the workers' startup; add the web app to `dev-all`; Playwright against the real stack; wave 4 (chaos drills, alerts, runbooks).
+
 Written by the master from the seven sessions' notes (`docs/sessions/*-notes.md` on each branch) and plan v4.3. It starts after all seven branches are merged (see [INTEGRATION.md](INTEGRATION.md)). Building rule: **Cline workers write all code and tests**; Claude only writes contracts and job briefs, and checks results.
 
 ## How the remaining work runs
