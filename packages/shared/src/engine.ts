@@ -26,7 +26,16 @@ export type EngineEvent =
   | { type: 'groups'; groups: GroupInfo[] }              // bootstrap or reconciliation result
   | { type: 'group_update'; group: Partial<GroupInfo> & { jid: string } }
   | { type: 'history_progress'; percent: number | null; done: boolean }
-  | { type: 'identity'; lid: string; pn: string };        // WhatsApp revealed a LID <-> phone pair
+  | { type: 'identity'; lid: string; pn: string }         // WhatsApp revealed a LID <-> phone pair
+  | { type: 'caught_up' }                                 // history replay finished (no more history events)
+  | { type: 'chats'; chats: EngineChat[] };               // chat names for the privacy picker
+
+/** One chat as the privacy picker lists it; name is the subject/push name, null when unknown. */
+export interface EngineChat {
+  jid: string;
+  name: string | null;
+  kind: 'dm' | 'group';
+}
 
 export interface SendTextOptions { quotedId?: string; mentions?: string[] }
 
