@@ -447,6 +447,11 @@ export class SessionHost {
       case 'groups':
         // The group cache is written by Inbound's own serialised write (4.6).
         return;
+      case 'caught_up':
+      case 'chats':
+        // Wave 0.5: nothing to do here yet (catch-up is driven by history_progress; chat names
+        // feed the privacy picker, which reads them from elsewhere).
+        return;
       default:
         return;
     }

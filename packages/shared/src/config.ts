@@ -23,12 +23,17 @@ export const ENV = {
   ANTHROPIC_API_KEY: 'brain only; tests never call the real API',
   BRAIN_PROVIDER: "'anthropic' | 'bedrock'",
   META_APP_SECRET: 'meta-adapter webhook signature check',
+  META_VERIFY_TOKEN: 'metawebhook GET verification (hub.verify_token)',
+  META_APP_ID: 'Meta app id (embedded signup)',
+  DOC_PARSER_URL: 'http://localhost:4500 (internal, app servers)',
+  EMBEDDINGS_URL: 'embeddings service base URL (brain)',
 } as const;
 
 export const BUCKETS = { media: 'media', library: 'library', exports: 'exports', quarantine: 'quarantine' } as const;
 
 /** Postgres NOTIFY channels (payload: a single id, never data). */
-export const NOTIFY = { inbox: 'inbox', outbox: 'outbox' } as const;   // payload: chatId / sessionId
+// payload: chatId / sessionId / accountId (ui: wake every dashboard socket of the account)
+export const NOTIFY = { inbox: 'inbox', outbox: 'outbox', ui: 'ui' } as const;
 
 /** Migration number ranges: each session writes only files in its own range (packages/db/migrations). */
 export const MIGRATION_RANGES = {

@@ -8,6 +8,7 @@ export const QUEUES = {
   exportImport: 'export-import',// api     -> workers (import)    { accountId, exportId }                jobId export-<exportId>
   libraryParse: 'library-parse',// api     -> workers -> doc-parser { accountId, docId }                 jobId doc-<docId>
   promiseDue: 'promise-due',    // brain   -> workers (reminder)  { accountId, promiseId }               jobId promise-<promiseId>
+  metaWebhook: 'meta-webhook',  // api     -> workers (meta)      { accountId, eventId }                 jobId meta-<eventId>
 } as const;
 
 export interface DraftJob { accountId: string; chatId: string; messageId: string }
@@ -16,5 +17,7 @@ export interface NotifyJob { accountId: string; userId?: string; kind: 'draft' |
 export interface ExportJob { accountId: string; exportId: string }
 export interface LibraryJob { accountId: string; docId: string }
 export interface PromiseJob { accountId: string; promiseId: string }
+/** Wave 0.3: one stored Meta webhook event for the meta-adapter processor. */
+export interface MetaWebhookJob { accountId: string; eventId: string }
 
 export const JOB_DEFAULTS = { attempts: 5, backoff: { type: 'exponential', delay: 2000 }, removeOnComplete: 1000 } as const;
