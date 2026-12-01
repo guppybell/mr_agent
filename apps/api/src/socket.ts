@@ -19,6 +19,7 @@ import { withTenant } from '@mr-agent/db';
 import { SOCKET_CATCHUP, SOCKET_EVENT, type UiEventEnvelope } from '@mr-agent/shared';
 import { DEFAULT_LIMITS, type ApiDeps } from './deps';
 import { verifyAccess } from './auth/tokens';
+import { buildSocketCorsOptions } from './app';
 import { UI_NOTIFY_CHANNEL, listUiEvents } from '../../../packages/db/src/ui-events';
 
 /** Must match withTenant: any account id that is not a uuid is never used in a query. */
@@ -193,7 +194,21 @@ export async function attachSocket(httpServer: HttpServer, deps: ApiDeps, opts: 
   const now = () => deps.now?.() ?? new Date();
 
   const serverOpts: Record<string, unknown> = {};
-  if (opts.corsOrigins && opts.corsOrigins.length) serverOpts.cors = { origin: opts.corsOrigins };
+  // Handshake CORS (plan 8.4 + the CORS job): polling preflights get the WEB_ORIGINS headers, every
+  // non-allowed origin's request is rejected (403) by engine.io. Allowed origins are also enforced
+  // below as allowRequest, so a WebSocket upgrade from a foreign origin never reaches a handshake.
+  if (opts.corsOrigins && opts.corsOrigins.length) {
+    const corsOpts = buildSocketCorsOptions(opts.corsOrigins);
+    serverOpts.cors = corsOpts;
+    const allowed = new Set(corsOpts.origin);
+    serverOpts.allowRequest = (req: { headers: { origin?: string | string[] } }, cb: (err: Error | null, ok?: boolean) => void) => {
+      const h = req.headers?.origin;
+      const origin = Array.isArray(h) ? h[0] : h;
+      // No origin header = a non-browser client (curl, our own services): same rule as the REST app.
+      if (origin === undefined) return cb(null, true);
+      return cb(null, allowed.has(origin));
+    };
+  }
   if (opts.adapter) serverOpts.adapter = opts.adapter;
   // Fastify's http server satisfies Socket.IO's expectations; the cast is only the type seam.
   const io = new Server(httpServer as unknown as ConstructorParameters<typeof Server>[0], serverOpts as never);
