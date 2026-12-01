@@ -19,7 +19,7 @@
 //
 // Plain Node ESM, no dependencies beyond the workspace (pg) and the installed tsx/next.
 import { spawn } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync, appendFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync, appendFileSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash, randomBytes } from 'node:crypto';
@@ -317,40 +317,6 @@ async function startDocStub(url) {
   return server;
 }
 
-/**
- * The installed next package re-exported through a directory of junctions under logs/ (git-ignored, no
- * .pnpm in the path). next 15.5's dev server mis-resolves its own client entries when its real path is the
- * pnpm store ('./C:/.../next/dist/client/next-dev.js'), which leaves every page at 500 with ENOENT
- * .next/fallback-build-manifest.json. Nothing of size is copied: each directory of the package is a junction
- * to the installed directory and only the top-level files are copied (they are a few MB). The directory is
- * rebuilt on every start, so a next upgrade is picked up.
- */
-function localNextPackage() {
-  const nextDir = dirname(resolve(join(ROOT, 'apps', 'web', 'node_modules', 'next', 'package.json')));
-  const home = join(LOG_DIR, 'next-local');
-  rmSync(home, { recursive: true, force: true });
-  mkdirSync(home, { recursive: true });
-  let entries;
-  try {
-    entries = readdirSync(nextDir);
-  } catch {
-    throw new Error(`cannot read the installed next package at ${nextDir}`);
-  }
-  for (const name of entries) {
-    const link = join(home, name);
-    const target = join(nextDir, name);
-    // Directories become junctions; files are copied (they are a few MB and a junction to a file is not
-    // readable on every Windows setup). The directory is rebuilt on every start, so a new version is picked up.
-    try {
-      if (statSync(target).isDirectory()) symlinkSync(target, link, 'junction');
-      else copyFileSync(target, link);
-    } catch (e) {
-      throw new Error(`cannot expose the installed next package (${name}): ${e.message}`);
-    }
-  }
-  return home;
-}
-
 /** A free control port for the session host (PORTS.sessionHostBase first). */async function pickControlPort() {
   for (let p = 4300; p < 4310; p++) if (await portFree(p)) return p;
   throw new Error('no free control port between 4300 and 4309');
@@ -457,17 +423,14 @@ async function startStack({ demo, secrets = generatedSecrets(), env = readEnvExa
   launch('session-host', tsxArgs('apps/wa-session-host/src/main.ts'), hostEnv, () => false);
 
   // The web app runs from apps/web (its own config, PORTS.web = 3000, NEXT_PUBLIC_API_URL = the API from
-  // baseEnv). Two things make `next dev` answer 500 with ENOENT apps/web/.next/fallback-build-manifest.json:
-  // (a) a stale .next - left by another copy of this repo, an earlier next version or a run killed while
-  // compiling - and (b) the installed next living under pnpm's .pnpm store, a path next 15.5 mis-resolves on
-  // Windows (its client entries become './C:/.../next/dist/client/next-dev.js'), so the compile never finishes.
-  // So .next is deleted before every start, and next is loaded through a small package of junctions in
-  // logs/next-local (no .pnpm in the path, nothing copied).
+  // baseEnv) with Turbopack (docs/RUNNING.md: the webpack dev server of next 15.5 fails on Windows with
+  // pnpm, ENOENT .next/fallback-build-manifest.json). A stale .next - left by another copy of this repo, an
+  // earlier next version or a run killed while compiling - breaks the dev server the same way, so it is
+  // deleted before every start.
   need('apps/web/node_modules/next/dist/bin/next');
   const webDir = join(ROOT, 'apps', 'web');
-  const nextRoot = localNextPackage();
   rmSync(join(webDir, '.next'), { recursive: true, force: true });
-  launch('web', [join(nextRoot, 'dist', 'bin', 'next'), 'dev', '-p', '3000'],
+  launch('web', [join(webDir, 'node_modules', 'next', 'dist', 'bin', 'next'), 'dev', '--turbopack', '-p', '3000'],
     { ...base, NEXT_PUBLIC_API_URL: 'http://localhost:4000' }, l => /Ready in|started server/i.test(l), {
     cwd: webDir,
   });

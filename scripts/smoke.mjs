@@ -6,7 +6,8 @@
 // Steps: inject a client message through the session host's POST /dev/inject, wait (max 60 s) until the
 // API lists the message and a draft for that chat, approve the draft with POST /v1/drafts/:id/send,
 // wait until GET /dev/sent on the host lists the send and the message status is 'sent', then check the
-// echo did not create a duplicate row. Prints PASS or FAIL with the failing step. Exit code 0 only on PASS.
+// echo did not create a duplicate row. With --with-stack a last step also loads the web app's root page
+// (200 with an HTML document within 90 s). Prints PASS or FAIL with the failing step. Exit code 0 only on PASS.
 //
 // The demo account is dev-all's: its TOTP secret is read from the local database (meta.demo_session) and
 // the sign-in code is generated from it, so no phone or authenticator app is involved.
@@ -107,13 +108,13 @@ async function totpCode(secretB64) {
 }
 
 /** Polls fn until it returns a truthy value or the deadline passes; returns the last value. */
-async function until(fn, ms = WAIT_MS) {
+async function until(fn, ms = WAIT_MS, everyMs = 500) {
   const end = Date.now() + ms;
   let last;
   while (Date.now() < end) {
     last = await fn();
     if (last) return last;
-    await sleep(500);
+    await sleep(everyMs);
   }
   return last;
 }
@@ -268,6 +269,17 @@ async function withStack() {
     if (!totpSecret) throw { step: 'sign-in', detail: 'the demo TOTP secret is missing (dev-all has not created the demo account?)' };
     const token = await signIn(totpSecret);
     const facts = await run(token, { INTERNAL_TOKEN: internalToken });
+    // Last step, web-home (only with the stack: the web app is dev-all's): the root page must answer 200
+    // with an HTML document. Poll every 2 s for 90 s; the first pages load while Turbopack compiles.
+    let lastHomeStatus = null;
+    const home = await until(async () => {
+      try {
+        const r = await call('http://localhost:3000/');
+        lastHomeStatus = r.status;
+        return r.status === 200 && typeof r.body === 'string' && r.body.includes('<html') ? true : null;
+      } catch { return null; }
+    }, 90_000, 2_000);
+    if (!home) throw { step: 'web-home', detail: `GET http://localhost:3000/ did not answer 200 with an HTML page within 90 s (last status: ${lastHomeStatus === null ? 'no response' : `HTTP ${lastHomeStatus}`})` };
     stopCode = 0;
     return facts;
   } finally {
