@@ -29,7 +29,81 @@ const CATCHUP_CAP = 5000;
 const THROTTLE_WINDOW_MS = 10_000;
 const MAX_TIMER_MS = 2 ** 31 - 1;
 
-export interface SocketHandshake { userId: string; accountId: string; tokenExpMs: number }
+export interface SocketHandshake { userId: string; accountId: string; familyId: string; tokenExpMs: number }
+
+/** The sign-in behind one live socket: the token's family. A revoked family cuts every socket holding it. */
+export interface SocketSignIn { accountId: string; familyId: string }
+
+/**
+ * Live sockets keyed by `accountId:familyId`, in-process. Socket.IO's local adapter keeps every socket in the
+ * instance that holds it, so a revoke only has to reach the sockets of this process (one worker per instance).
+ * Module state on purpose: the auth service (which runs inside Fastify) disconnects them without a circular
+ * import of the HTTP server.
+ */
+const LIVE = new Map<string, Set<Socket>>();
+const signInKey = (accountId: string, familyId: string) => `${accountId}:${familyId}`;
+const deviceKey = (accountId: string, deviceId: string) => `${accountId}:device:${deviceId}`;
+/**
+ * Sign-ins revoked by this process while their access tokens may still be valid. In memory only, on purpose: a
+ * socket lives in the process that holds it, so only that process has to remember the revoke. Nothing here is
+ * logged or persisted: ids of sign-ins are enough and must not be written to Redis or disk.
+ */
+const REVOKED_SIGN_INS = new Set<string>();
+
+function remember(s: SocketSignIn, socket: Socket) {
+  const key = signInKey(s.accountId, s.familyId);
+  const set = LIVE.get(key);
+  if (set) set.add(socket); else LIVE.set(key, new Set([socket]));
+}
+
+function forget(s: SocketSignIn, socket: Socket) {
+  const key = signInKey(s.accountId, s.familyId);
+  const set = LIVE.get(key);
+  if (!set) return;
+  set.delete(socket);
+  if (!set.size) LIVE.delete(key);
+}
+
+const liveSocketsFor = (accountId: string, familyId: string) => LIVE.get(signInKey(accountId, familyId))?.size ?? 0;
+
+/**
+ * Disconnects every socket authenticated with this sign-in (revoked refresh family, revoked device). Returns
+ * how many sockets were cut, so callers can audit it. A client that reconnects gets a fresh handshake: the
+ * token is verified and the revoked family is refused there.
+ */
+export function disconnectSignIn(accountId: string, familyId: string): number {
+  const key = signInKey(accountId, familyId);
+  const set = LIVE.get(key);
+  if (!set) return 0;
+  const victims = [...set];
+  LIVE.delete(key);
+  for (const s of victims) {
+    try { s.disconnect(true); } catch { /* already gone: nothing left to cut */ }   // 'io server disconnect'
+  }
+  return victims.length;
+}
+
+/**
+ * Cuts every live socket of this sign-in and remembers it as revoked, so a reconnect with a still-valid access
+ * token is refused until it expires. Called by the auth service from inside its own transaction on the
+ * connection that triggered the revoke (token reuse), so nothing here may throw or await: the caller's row
+ * update must not be rolled back by a socket-side problem.
+ */
+export function revokeSignInSockets(accountId: string, familyId: string, deviceId?: string | null): number {
+  REVOKED_SIGN_INS.add(signInKey(accountId, familyId));
+  if (deviceId) REVOKED_SIGN_INS.add(deviceKey(accountId, deviceId));
+  return disconnectSignIn(accountId, familyId);
+}
+
+/** Handshake check: true once this sign-in (refresh family) or its device was revoked on this process. */
+export function isSignInRevoked(accountId: string, familyId: string, deviceId?: string | null): boolean {
+  return REVOKED_SIGN_INS.has(signInKey(accountId, familyId)) || (!!deviceId && REVOKED_SIGN_INS.has(deviceKey(accountId, deviceId)));
+}
+
+/** Test helper: how many sockets this process still holds for a sign-in. */
+export function liveSockets(accountId: string, familyId: string): number {
+  return liveSocketsFor(accountId, familyId);
+}
 
 /** Reads `exp` (seconds) from an already-verified token. null if absent. */
 function tokenExpiryMs(token: string): number | null {
@@ -50,8 +124,10 @@ export async function checkHandshake(deps: ApiDeps, token: unknown, now: Date): 
   if (!claims) return null;
   const exp = tokenExpiryMs(token);
   if (exp === null || exp <= now.getTime()) return null;
+  // A revoked sign-in never gets a (re)connection, even while its access token is still valid.
+  try { if (deps.auth.isSignInRevoked(claims.accountId, claims.familyId, claims.deviceId)) return null; } catch { return null; }
   // Clients may only supply the token; an accountId in the handshake is ignored (token wins).
-  return { userId: claims.userId, accountId: claims.accountId, tokenExpMs: exp };
+  return { userId: claims.userId, accountId: claims.accountId, familyId: claims.familyId, tokenExpMs: exp };
 }
 
 /** 'accountId:sessionId:seq' -> parts, or null when malformed (ignored by the listener). */
@@ -129,6 +205,7 @@ export async function attachSocket(httpServer: HttpServer, deps: ApiDeps, opts: 
       if (!hs) return next(new Error('unauthorized'));
       socket.data.accountId = hs.accountId;
       socket.data.userId = hs.userId;
+      socket.data.familyId = hs.familyId;
       socket.data.tokenExpMs = hs.tokenExpMs;
       socket.data.throttle = new EventThrottle(limits.socketEventsPer10s);
       next();
@@ -139,6 +216,10 @@ export async function attachSocket(httpServer: HttpServer, deps: ApiDeps, opts: 
 
   io.on('connection', (socket: Socket) => {
     const accountId = socket.data.accountId as string;
+    // The sign-in this socket belongs to: a revoke of the family (or its device) disconnects it at once.
+    const signIn: SocketSignIn = { accountId, familyId: socket.data.familyId as string };
+    remember(signIn, socket);
+    socket.on('disconnect', () => forget(signIn, socket));
     // The room comes from the token. A client-sent room name is ignored.
     void socket.join(ACCOUNT_ROOM(accountId));
 

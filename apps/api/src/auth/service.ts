@@ -15,14 +15,16 @@ import {
 import type { AuthenticationResponseJSON, RegistrationResponseJSON } from '@simplewebauthn/server';
 import { withTenant } from '@mr-agent/db';
 import type { KeyValue } from '../kv';
+import { isSignInRevoked, revokeSignInSockets } from '../socket';
 import { openSecret, sealSecret } from './crypto';
-import { issueTokens, rotateRefresh, type TokenPair, type TokenSettings } from './tokens';
+import { issueTokens, revokeFamily, rotateRefresh, type TokenPair, type TokenSettings } from './tokens';
 import { newTotpSecret, otpauthUri, verifyTotp } from './totp';
 
 const CHALLENGE_TTL_SEC = 300;
 const MAX_FAILED = 5;
 const LOCK_MS = 15 * 60_000;
 const MFA_PURPOSE = 'user_mfa';
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export interface AuthSettings extends TokenSettings {
   masterKey: Buffer;
@@ -40,6 +42,9 @@ const normEmail = (e: unknown) => (typeof e === 'string' ? e.trim().toLowerCase(
 
 export class AuthService {
   constructor(private pool: Pool, private kv: KeyValue, private s: AuthSettings, private clock: () => Date = () => new Date()) {}
+
+  /** Test seam: moves the service clock (single-use codes need distinct steps in a fast test). */
+  setClock(clock: () => Date): void { this.clock = clock; }
 
   private async findUser(email: string) {
     if (!email || email.length > 320) return null;
@@ -120,9 +125,44 @@ export class AuthService {
   }
 
   async refresh(token: unknown): Promise<TokenPair> {
-    const out = await rotateRefresh(this.pool, this.s, typeof token === 'string' ? token : undefined, this.clock());
+    // Reuse of a rotated token revokes the family; revokeSignInSockets cuts its live sockets in the same tick.
+    const out = await rotateRefresh(this.pool, this.s, typeof token === 'string' ? token : undefined, this.clock(),
+      r => { revokeSignInSockets(r.accountId, r.familyId, r.deviceId); });
     if (!out) throw new AuthError('invalid_credentials');
     return out;
+  }
+
+  /** Handshake check: true once this sign-in (refresh family) or its device was revoked. */
+  isSignInRevoked(accountId: string, familyId: string, deviceId?: string | null): boolean {
+    return isSignInRevoked(accountId, familyId, deviceId);
+  }
+
+  /** Signs every sign-in of this device out at once: its refresh families are revoked, their sockets cut. */
+  async revokeDevice(accountId: string, userId: string, deviceId: string, reason = 'device_revoked'): Promise<void> {
+    if (typeof deviceId !== 'string' || !UUID.test(deviceId)) throw new AuthError('invalid_request', 400);
+    const now = this.clock();
+    await withTenant(this.pool, accountId, async db => {
+      const r = await db.query<{ family_id: string }>('SELECT DISTINCT family_id FROM refresh_tokens WHERE device_id = $1', [deviceId]);
+      await db.query('UPDATE refresh_tokens SET revoked_at = $2 WHERE device_id = $1 AND revoked_at IS NULL', [deviceId, now]);
+      await db.query('UPDATE user_devices SET revoked_at = $3 WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL', [deviceId, userId, now]);
+      let cut = 0;
+      for (const familyId of new Set(r.rows.map(x => x.family_id))) cut += revokeSignInSockets(accountId, familyId, deviceId);
+      await this.audit(db, accountId, userId, reason, { deviceId, families: r.rows.length, sockets: cut });
+    });
+  }
+
+  /**
+   * Signs one refresh-token family out everywhere: rows revoked, every live socket of it disconnected at once,
+   * and the family remembered as revoked so a reconnect with a still-valid access token is refused until it expires.
+   */
+  async revokeSignIn(accountId: string, userId: string, familyId: string, reason = 'signed_out'): Promise<void> {
+    if (typeof familyId !== 'string' || !UUID.test(familyId)) throw new AuthError('invalid_request', 400);
+    await withTenant(this.pool, accountId, async db => {
+      const r = await db.query<{ device_id: string | null }>('SELECT device_id FROM refresh_tokens WHERE family_id = $1', [familyId]);
+      await revokeFamily(db, familyId, this.clock());
+      const cut = revokeSignInSockets(accountId, familyId);
+      await this.audit(db, accountId, userId, reason, { familyId, sockets: cut, deviceId: r.rows[0]?.device_id ?? null });
+    });
   }
 
   /** Signed-in: options to add a passkey to this user. */

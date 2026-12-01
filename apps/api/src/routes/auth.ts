@@ -55,6 +55,25 @@ export function authRoutes(deps: ApiDeps) {
       }, async req => deps.auth.refresh((req.body as { refreshToken: string }).refreshToken));
     });
 
+    // Signed-in sign-out: the current sign-in (refresh family) is revoked and its live sockets are cut at once
+    // (plan 7/11: never wait for the access token to expire).
+    app.register(async signed => {
+      signed.addHook('onRequest', requireAuth(deps));
+      signed.post('/v1/auth/logout', async (req, reply) => {
+        const a = authOf(req);
+        await deps.auth.revokeSignIn(a.accountId, a.userId, a.familyId);
+        return reply.code(204).send();
+      });
+      // Sign-out of another signed-in device of this user: its refresh families and sockets are revoked.
+      signed.post('/v1/auth/logout/device', {
+        schema: { body: { type: 'object', required: ['deviceId'], properties: { deviceId: { type: 'string', maxLength: 64 } }, additionalProperties: false } },
+      }, async (req, reply) => {
+        const a = authOf(req);
+        await deps.auth.revokeDevice(a.accountId, a.userId, (req.body as { deviceId: string }).deviceId);
+        return reply.code(204).send();
+      });
+    });
+
     // Signed-in passkey registration.
     app.register(async signed => {
       signed.addHook('onRequest', requireAuth(deps));
