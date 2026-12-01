@@ -1,21 +1,29 @@
-// Workers entry point: only the BullMQ consumers (draft -> brain over HTTP, notify -> web push).
-// The claim loop (LISTEN 'inbox' + polling, per-account claiming, back-pressure) is NOT built here.
+// Workers entry point: the BullMQ consumers (draft -> brain over HTTP, notify -> web push) AND the claim
+// loop (plan 8.2 steps 6-9): startClaimer LISTENs on 'inbox' on the direct connection with a 1.5 s polling
+// fallback, and every run() is one pollOnce that claims and processes due work per account and hands the
+// committed side jobs to the BullMQ producers (draft, notify, media).
 //
-// Environment: APP_DATABASE_URL (app_user pool), DIRECT_DATABASE_URL (unpooled, reserved for the future
-// LISTEN connection), REDIS_URL, BRAIN_URL, INTERNAL_TOKEN, VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY,
-// VAPID_SUBJECT. Without all three VAPID values, web push is disabled and notify jobs fail fast.
-// Graceful shutdown: SIGINT/SIGTERM close the workers, the producers and the database pool; ids only in logs.
+// Environment: APP_DATABASE_URL (app_user pool), DIRECT_DATABASE_URL (unpooled, used for the LISTEN
+// connection; falls back to APP_DATABASE_URL when unset), REDIS_URL, BRAIN_URL, INTERNAL_TOKEN,
+// VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY, VAPID_SUBJECT. Without all three VAPID values, web push is disabled
+// and notify jobs fail fast.
+// Graceful shutdown: SIGINT/SIGTERM stop the claimer (a run() in flight is awaited), then close the
+// workers, the producers and the database pool; ids only in logs.
 import pg from 'pg';
 import type { Pool } from 'pg';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Queue } from 'bullmq';
-import type { Worker } from 'bullmq';
+import type { ConnectionOptions, Worker } from 'bullmq';
 import webpush from 'web-push';
-import { QUEUES } from '@mr-agent/shared';
-import { redisProducerOptions, startConsumers } from './queues';
-import type { QueueLike } from './queues';
+import { JOB_DEFAULTS, QUEUES } from '@mr-agent/shared';
+import { createProducers, createSideProducers, startConsumers } from './queues';
+import type { DraftQueue, NotifyQueue, Producers, QueueFactory, QueueLike } from './queues';
 import type { PushDevice, PushSender } from './notify';
+import { pollOnce } from './claim-loop';
+import type { SideJob } from './process-item';
+import { startClaimer } from './wakeup';
+import type { Claimer } from './wakeup';
 
 export interface WorkerEnv {
   APP_DATABASE_URL: string;
@@ -34,9 +42,12 @@ export function readEnv(env: NodeJS.ProcessEnv = process.env): WorkerEnv {
     if (!v) throw new Error(`${name} is not set`);
     return v;
   };
+  const appUrl = need('APP_DATABASE_URL');
   return {
-    APP_DATABASE_URL: need('APP_DATABASE_URL'),
-    ...(env.DIRECT_DATABASE_URL ? { DIRECT_DATABASE_URL: env.DIRECT_DATABASE_URL } : {}),
+    APP_DATABASE_URL: appUrl,
+    // The LISTEN connection must not go through a transaction-mode pooler: prefer the direct URL, and
+    // fall back to APP_DATABASE_URL when the deployment has no separate unpooled URL.
+    DIRECT_DATABASE_URL: env.DIRECT_DATABASE_URL || appUrl,
     REDIS_URL: need('REDIS_URL'),
     BRAIN_URL: need('BRAIN_URL'),
     INTERNAL_TOKEN: need('INTERNAL_TOKEN'),
@@ -86,20 +97,91 @@ export interface RunningWorkers {
   close(): Promise<void>;
 }
 
+/** The claim loop's knobs; tests inject a direct URL, a poll interval, an enqueue and a per-item step. */
+export interface ClaimConfig {
+  /** Unpooled URL of the LISTEN connection; defaults to DIRECT_DATABASE_URL, then APP_DATABASE_URL. */
+  directUrl?: string;
+  pollMs?: number;
+  /** Where the committed side jobs go; defaults to the BullMQ producers (draft, notify, media). */
+  enqueue?: (jobs: SideJob[]) => Promise<void>;
+  /** The per-item step of the claim loop; defaults to processItem inside pollOnce. */
+  process?: Parameters<typeof pollOnce>[0]['process'];
+}
+
+/** Producer factories of startWorkers; tests pass fakes so BullMQ (and Redis) stay out of the unit tests. */
+export interface WorkerProducers {
+  factory?: QueueFactory;
+  side?: QueueFactory;
+}
+
 /**
- * Starts the consumers and returns a close() that shuts everything down in order: workers first
- * (finished jobs are not interrupted), then producers and the pool.
+ * The three producers the claim loop enqueues to (draft and notify, plus media download for the session
+ * host), built once over one Redis URL. Each producer fails fast instead of buffering while Redis is down.
+ * The typed producers only take validated job data, so they are wrapped here: the claim loop's side jobs
+ * already carry the contract shape and their deterministic id.
  */
-export async function startWorkers(env: WorkerEnv): Promise<RunningWorkers> {
+function claimProducers(rig: WorkerProducers, redisUrl: string): Producers {
+  const connection: ConnectionOptions = { url: redisUrl };
+  const byQueue = new Map<string, QueueLike>();
+  const { draft, notify } = createProducers({ ...rig, connection });
+  byQueue.set(QUEUES.draft, asQueueLike(draft));
+  byQueue.set(QUEUES.notify, asQueueLike(notify));
+  return {
+    get(name: string) {
+      if (name === QUEUES.draft || name === QUEUES.notify) return byQueue.get(name);
+      // The other side jobs (media download for the session host) get their producer on first use, so a
+      // process that never produces media holds no connection for it; closed with the rest at shutdown.
+      const q = byQueue.get(name) ?? mediaProducer(rig, connection);
+      byQueue.set(name, q);
+      return q;
+    },
+    async close() {
+      for (const q of new Set(byQueue.values())) await q.close().catch(() => {});
+    },
+  };
+}
+
+/** DraftQueue/NotifyQueue as one QueueLike: their add() takes the validated job, never an id. */
+function asQueueLike(producer: DraftQueue | NotifyQueue): QueueLike {
+  return {
+    add: (_name, data) => producer.add(data as never),
+    close: () => producer.close(),
+  };
+}
+
+/** The media-download producer (QUEUES.mediaDownload); jobId media-<messageId>, as processItem sets it. */
+function mediaProducer(rig: WorkerProducers, connection: ConnectionOptions): QueueLike {
+  return createSideProducers({ ...(rig.side ? { factory: rig.side } : {}), connection }).media;
+}
+
+/**
+ * Sends one batch of committed side jobs to its producer. Ids are deterministic (draft-<messageId>,
+ * notify-<kind>-<refId>, media-<messageId>) so a re-derived job never creates a second one; the job
+ * defaults (5 attempts, exponential backoff) are the contract's JOB_DEFAULTS.
+ */
+function producerEnqueue(producers: Producers): (jobs: SideJob[]) => Promise<void> {
+  return async jobs => {
+    for (const job of jobs) {
+      const q = producers.get(job.queue);
+      if (!q) continue;                                   // a queue we do not produce: nothing to lose
+      await q.add(job.queue, job.data, { ...JOB_DEFAULTS, jobId: job.jobId });
+    }
+  };
+}
+
+/**
+ * Starts the claim loop (startClaimer -> pollOnce) and the BullMQ consumers, and returns a close() that
+ * shuts everything down in order: the claimer first (its run() in flight is awaited, so no side job is
+ * enqueued after the producers closed), then the workers (finished jobs are not interrupted), then the
+ * producers and the pool.
+ */
+export async function startWorkers(env: WorkerEnv, claim: ClaimConfig = {}, rig: WorkerProducers = {}): Promise<RunningWorkers> {
   const pool: Pool = new pg.Pool({
     connectionString: env.APP_DATABASE_URL,
     // One extra connection than the workers need, so they never wait on the pool.
     max: 8,
   });
-  // The other side jobs (media, export-import, library-parse, promise-due) are not consumed here; these
-  // two producers are kept open so the future claim loop can enqueue draft and notify jobs on one place.
-  const producers: QueueLike[] = [new Queue(QUEUES.draft, redisProducerOptions(env.REDIS_URL)),
-    new Queue(QUEUES.notify, redisProducerOptions(env.REDIS_URL))];
+  const producers = claimProducers(rig, env.REDIS_URL);
   const cfg = pushConfig(env);
   const send: PushSender = cfg
     ? webPushSender(cfg)
@@ -111,27 +193,31 @@ export async function startWorkers(env: WorkerEnv): Promise<RunningWorkers> {
     send,
     connection: { url: env.REDIS_URL },
   });
+  const enqueue = claim.enqueue ?? producerEnqueue(producers);
+  const directUrl = claim.directUrl ?? env.DIRECT_DATABASE_URL ?? env.APP_DATABASE_URL;
+  const claimer: Claimer = startClaimer({
+    directUrl,
+    ...(claim.pollMs !== undefined ? { pollMs: claim.pollMs } : {}),
+    run: () => pollOnce({ pool, enqueue, ...(claim.process ? { process: claim.process } : {}) }),
+  });
   let closing = false;
   return {
     async close() {
       if (closing) return;
       closing = true;
+      await claimer.stop();
       await Promise.all(workers.map(w => w.close()));
-      await closeProducers(producers);
+      await producers.close();
       await pool.end();
     },
   };
-}
-
-async function closeProducers(queues: QueueLike[]): Promise<void> {
-  for (const q of queues) await q.close().catch(() => {});
 }
 
 /* istanbul ignore next -- process wiring, exercised by hand, not by the unit tests */
 async function main(): Promise<void> {
   const env = readEnv();
   const running = await startWorkers(env);
-  process.stdout.write('workers: draft and notify consumers started\n');
+  process.stdout.write('workers: consumers and claim loop started\n');
   const stop = (signal: string) => {
     process.stdout.write(`workers: ${signal}, shutting down\n`);
     running.close()

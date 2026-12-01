@@ -103,6 +103,16 @@ export interface QueueLike {
   close(): Promise<void>;
 }
 
+/**
+ * A fixed set of producers (one per queue), so a service can create its queues once and both add jobs
+ * and close them at shutdown.
+ */
+export interface Producers {
+  /** The producer of one queue name (see QUEUES), or undefined when this service does not produce it. */
+  get(name: string): QueueLike | undefined;
+  close(): Promise<void>;
+}
+
 export type QueueFactory = (name: string, opts: QueueOptions) => QueueLike;
 
 export const defaultQueueFactory: QueueFactory = (name, opts) => new Queue(name, opts);
@@ -126,6 +136,9 @@ export class DraftQueue {
     const data = parseDraftJob(job);
     return this.queue.add(QUEUES.draft, data, { ...JOB_DEFAULTS, jobId: jobIds.draft(job.messageId) });
   }
+  close(): Promise<void> {
+    return this.queue.close();
+  }
 }
 
 /** Notify job: jobId notify-<kind>-<refId>. */
@@ -137,6 +150,9 @@ export class NotifyQueue {
   async add(job: NotifyJob): Promise<unknown> {
     const data = parseNotifyJob(job);
     return this.queue.add(QUEUES.notify, data, { ...JOB_DEFAULTS, jobId: jobIds.notify(job.kind, job.refId) });
+  }
+  close(): Promise<void> {
+    return this.queue.close();
   }
 }
 
@@ -153,6 +169,17 @@ export function createProducers(opts: ProducerOptions = {}): { draft: DraftQueue
     ? (name, qo) => new Queue(name, { ...qo, connection: { ...opts.connection, enableOfflineQueue: false } })
     : defaultQueueFactory);
   return { draft: new DraftQueue(factory), notify: new NotifyQueue(factory) };
+}
+
+/**
+ * Producers for the other side jobs the claim loop produces (plan 8.2 step 7): media download for the
+ * session host. The claim loop adds jobs by name with their deterministic id (media-<messageId>), so no
+ * strict parser is needed here; the consumer validates the data. Same fail-fast producer connection.
+ */
+export function createSideProducers(opts: ProducerOptions = {}): { media: QueueLike } {
+  const factory = opts.factory ?? defaultQueueFactory;
+  const options: QueueOptions = opts.connection ? { connection: opts.connection } : PRODUCER_OPTIONS;
+  return { media: factory(QUEUES.mediaDownload, options) };
 }
 
 export interface ConsumerDeps {
