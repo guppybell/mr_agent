@@ -16,16 +16,31 @@ import { pathToFileURL } from 'node:url';
 import { Queue } from 'bullmq';
 import type { ConnectionOptions, Worker } from 'bullmq';
 import webpush from 'web-push';
-import { JOB_DEFAULTS, QUEUES } from '@mr-agent/shared';
-import { createProducers, createSideProducers, startConsumers } from './queues';
-import type { DraftQueue, NotifyQueue, Producers, QueueFactory, QueueLike } from './queues';
+import { JOB_DEFAULTS, PORTS, QUEUES } from '@mr-agent/shared';
+import { s3DocStore } from '@mr-agent/library';
+import { localMaskVault, s3RawStore } from '../../../packages/importer/src/index';
+import type { MaskVault } from '../../../packages/importer/src/index';
+import { createProducers, createSideProducers, startConsumers, startSideJobWorkers } from './queues';
+import type { ConsumerDeps, DraftQueue, NotifyQueue, Producers, QueueFactory, QueueLike, WorkerCtor } from './queues';
 import type { PushDevice, PushSender } from './notify';
 import { pollOnce } from './claim-loop';
 import type { SideJob } from './process-item';
 import { startClaimer } from './wakeup';
 import type { Claimer } from './wakeup';
 
-export interface WorkerEnv {
+/** Extra config of the wave-2 consumers (export-import, library-parse; enqueued by the api / brain). */
+export interface Wave2Env {
+  /** S3-compatible endpoint for the exports and library buckets (S3_ENDPOINT). */
+  S3_ENDPOINT?: string;
+  S3_ACCESS_KEY?: string;
+  S3_SECRET_KEY?: string;
+  /** Export mask-map master key, 32 bytes hex (LOCAL_MASTER_KEY; a KMS vault replaces it later). */
+  LOCAL_MASTER_KEY?: string;
+  /** Doc-parser base URL; defaults to http://127.0.0.1:<PORTS.docParser> when unset. */
+  DOC_PARSER_URL?: string;
+}
+
+export interface WorkerEnv extends Wave2Env {
   APP_DATABASE_URL: string;
   DIRECT_DATABASE_URL?: string;
   REDIS_URL: string;
@@ -54,6 +69,11 @@ export function readEnv(env: NodeJS.ProcessEnv = process.env): WorkerEnv {
     ...(env.VAPID_PUBLIC_KEY ? { VAPID_PUBLIC_KEY: env.VAPID_PUBLIC_KEY } : {}),
     ...(env.VAPID_PRIVATE_KEY ? { VAPID_PRIVATE_KEY: env.VAPID_PRIVATE_KEY } : {}),
     ...(env.VAPID_SUBJECT ? { VAPID_SUBJECT: env.VAPID_SUBJECT } : {}),
+    ...(env.S3_ENDPOINT ? { S3_ENDPOINT: env.S3_ENDPOINT } : {}),
+    ...(env.S3_ACCESS_KEY ? { S3_ACCESS_KEY: env.S3_ACCESS_KEY } : {}),
+    ...(env.S3_SECRET_KEY ? { S3_SECRET_KEY: env.S3_SECRET_KEY } : {}),
+    ...(env.LOCAL_MASTER_KEY ? { LOCAL_MASTER_KEY: env.LOCAL_MASTER_KEY } : {}),
+    ...(env.DOC_PARSER_URL ? { DOC_PARSER_URL: env.DOC_PARSER_URL } : {}),
   };
 }
 
@@ -112,6 +132,25 @@ export interface ClaimConfig {
 export interface WorkerProducers {
   factory?: QueueFactory;
   side?: QueueFactory;
+  /**
+   * Tests: the Worker constructor for the four wave-2 side-job consumers, so no Redis connection is
+   * opened (startConsumers' own draft/notify workers already carry no wave-2 deps and may use it too).
+   */
+  workerFactory?: WorkerCtor;
+}
+
+/** S3 settings of the exports + library stores, from the environment (credentials never logged). */
+function s3Config(env: Partial<Wave2Env>): { endpoint?: string; accessKeyId?: string; secretAccessKey?: string } {
+  return {
+    ...(env.S3_ENDPOINT ? { endpoint: env.S3_ENDPOINT } : {}),
+    ...(env.S3_ACCESS_KEY ? { accessKeyId: env.S3_ACCESS_KEY } : {}),
+    ...(env.S3_SECRET_KEY ? { secretAccessKey: env.S3_SECRET_KEY } : {}),
+  };
+}
+
+/** The doc-parser base URL: DOC_PARSER_URL, else the internal loopback default from PORTS. */
+export function docParserUrl(env: Partial<Wave2Env>): string {
+  return env.DOC_PARSER_URL || `http://127.0.0.1:${PORTS.docParser}`;
 }
 
 /**
@@ -170,12 +209,42 @@ function producerEnqueue(producers: Producers): (jobs: SideJob[]) => Promise<voi
 }
 
 /**
+ * The four side-job consumers of the job queues (export-import, library-parse, meta-webhook,
+ * promise-due), built exactly like the draft/notify consumers (one BullMQ Worker each, same options,
+ * same close()) with their deps read from the environment: the S3 stores (S3_ENDPOINT, S3_ACCESS_KEY,
+ * S3_SECRET_KEY), the export mask vault (LOCAL_MASTER_KEY, built on first use) and the doc parser URL
+ * (DOC_PARSER_URL, else http://127.0.0.1:<PORTS.docParser>). A due promise's notify side job goes to
+ * `notify` (deterministic id, so a retry re-adds nothing). Tests pass a fake Worker constructor, so
+ * no Redis connection is opened.
+ */
+export function startJobConsumers(
+  env: Partial<WorkerEnv>,
+  deps: Omit<ConsumerDeps, 'exportImport' | 'libraryParse' | 'metaWebhook' | 'promiseDue' | 'notify'>,
+  notify?: QueueLike,
+): Worker[] {
+  const s3 = s3Config(env);
+  let vault: MaskVault | undefined;
+  const importVault = (): MaskVault => (vault ??= localMaskVault(env.LOCAL_MASTER_KEY ?? ''));
+  return startSideJobWorkers({
+    ...deps,
+    exportImport: { raw: s3RawStore(s3), get vault() { return importVault(); }, agentNames: [] },
+    libraryParse: { store: s3DocStore(s3), parserUrl: docParserUrl(env) },
+    metaWebhook: {},
+    promiseDue: {},
+    ...(notify ? { notify } : {}),
+  });
+}
+
+/**
  * Starts the claim loop (startClaimer -> pollOnce) and the BullMQ consumers, and returns a close() that
  * shuts everything down in order: the claimer first (its run() in flight is awaited, so no side job is
  * enqueued after the producers closed), then the workers (finished jobs are not interrupted), then the
- * producers and the pool.
+ * producers and the pool. The extra `jobConsumers` (the four side-job consumers of startJobConsumers)
+ * are closed with the draft/notify workers.
  */
-export async function startWorkers(env: WorkerEnv, claim: ClaimConfig = {}, rig: WorkerProducers = {}): Promise<RunningWorkers> {
+export async function startWorkers(
+  env: WorkerEnv, claim: ClaimConfig = {}, rig: WorkerProducers = {}, jobConsumers: Worker[] = [],
+): Promise<RunningWorkers> {
   const pool: Pool = new pg.Pool({
     connectionString: env.APP_DATABASE_URL,
     // One extra connection than the workers need, so they never wait on the pool.
@@ -186,13 +255,14 @@ export async function startWorkers(env: WorkerEnv, claim: ClaimConfig = {}, rig:
   const send: PushSender = cfg
     ? webPushSender(cfg)
     : async () => ({ error: 'push_disabled' });   // no VAPID: notify jobs fail fast instead of pretending
-  const workers: Worker[] = startConsumers({
+  const workers: Worker[] = [...startConsumers({
     pool,
     brainUrl: env.BRAIN_URL,
     internalToken: env.INTERNAL_TOKEN,
     send,
     connection: { url: env.REDIS_URL },
-  });
+    ...(rig.workerFactory ? { workerFactory: rig.workerFactory } : {}),
+  }), ...jobConsumers];
   const enqueue = claim.enqueue ?? producerEnqueue(producers);
   const directUrl = claim.directUrl ?? env.DIRECT_DATABASE_URL ?? env.APP_DATABASE_URL;
   const claimer: Claimer = startClaimer({
@@ -216,7 +286,15 @@ export async function startWorkers(env: WorkerEnv, claim: ClaimConfig = {}, rig:
 /* istanbul ignore next -- process wiring, exercised by hand, not by the unit tests */
 async function main(): Promise<void> {
   const env = readEnv();
-  const running = await startWorkers(env);
+  const pool: Pool = new pg.Pool({ connectionString: env.APP_DATABASE_URL });
+  const cfg = pushConfig(env);
+  const send: PushSender = cfg ? webPushSender(cfg) : async () => ({ error: 'push_disabled' });
+  // The four job queues (export-import, library-parse, meta-webhook, promise-due) next to the claim loop
+  // and the draft/notify consumers; startWorkers' close() closes them all.
+  const jobConsumers: Worker[] = startJobConsumers(env, {
+    pool, brainUrl: env.BRAIN_URL, internalToken: env.INTERNAL_TOKEN, send, connection: { url: env.REDIS_URL },
+  });
+  const running = await startWorkers(env, {}, {}, jobConsumers);
   process.stdout.write('workers: consumers and claim loop started\n');
   const stop = (signal: string) => {
     process.stdout.write(`workers: ${signal}, shutting down\n`);

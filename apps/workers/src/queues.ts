@@ -11,6 +11,16 @@ import type { PushSender } from './notify';
 import { handleNotifyJob } from './notify';
 import type { DraftDeps } from './draft';
 import { RateLimitedError, handleDraftJob } from './draft';
+// The four side-job consumers of BACKEND-REMAINING wave 2 (export-import, library-parse, meta-webhook,
+// promise-due). They only export their handler + deps type; the Worker wiring lives here.
+import type { ExportImportDeps, ExportImportResult } from './consumers/export-import';
+import { handleExportImport } from './consumers/export-import';
+import type { LibraryParseDeps, LibraryParseResult } from './consumers/library-parse';
+import { handleLibraryParse } from './consumers/library-parse';
+import type { MetaWebhookDeps, MetaWebhookJob } from './consumers/meta-webhook';
+import { handleMetaWebhook } from './consumers/meta-webhook';
+import type { PromiseDueDeps, PromiseDueResult } from './consumers/promise-due';
+import { handlePromiseDue } from './consumers/promise-due';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export { UUID as UUID_RE };
@@ -192,11 +202,136 @@ export interface ConsumerDeps {
   /** Tests: in-memory "connection"; default uses REDIS_URL passed in `connection`. */
   connection: ConnectionOptions;
   workerOptions?: Partial<WorkerOptions>;
+  /**
+   * Deps of the four wave-2 consumers, minus the pool they share with draft/notify. main.ts builds
+   * them from the environment (S3 store, mask vault, doc parser URL); tests pass fakes. When unset,
+   * only the draft and notify consumers start (the original two-consumer wiring).
+   */
+  exportImport?: Omit<ExportImportDeps, 'pool'>;
+  libraryParse?: Omit<LibraryParseDeps, 'pool'>;
+  metaWebhook?: Omit<MetaWebhookDeps, 'pool'>;
+  promiseDue?: Omit<PromiseDueDeps, 'pool'>;
+  /** The producers the promise-due consumer hands its notify side job to (after the commit). */
+  notify?: QueueLike;
+  /** Tests: the BullMQ Worker constructor, so no Redis connection is opened. Defaults to bullmq's Worker. */
+  workerFactory?: WorkerCtor;
 }
 
 /**
- * The two BullMQ consumers: draft (brain over HTTP) and notify (push). Job defaults (5 attempts,
- * exponential backoff from 2 s) come from JOB_DEFAULTS.
+ * The Worker constructor startConsumers uses: bullmq's Worker in production (makeBullWorker), a fake
+ * factory in tests. Called as a plain function, so any function (arrow or constructor) can stand in.
+ */
+export type WorkerCtor<W = Worker> = (name: string,
+  processor: (job: ProcessJob<unknown>) => Promise<unknown>, opts: WorkerOptions) => W;
+
+/** The production Worker constructor (BullMQ's Worker, built through a callable factory). */
+export function makeBullWorker(
+  name: string, processor: (job: ProcessJob<unknown>) => Promise<unknown>, opts: WorkerOptions,
+): Worker {
+  return new Worker(name, processor, opts);
+}
+
+/**
+ * The side-job parser of the promise-due queue: job data from Redis is untrusted, so both ids must
+ * be uuids (same rule as parseDraftJob / parseNotifyJob above).
+ */
+export function parsePromiseJob(data: unknown): { accountId: string; promiseId: string } {
+  const d = (data ?? {}) as Record<string, unknown>;
+  if (!isUuid(d.accountId) || !isUuid(d.promiseId)) throw new Error('invalid_job_data: promise');
+  return { accountId: d.accountId, promiseId: d.promiseId };
+}
+
+/** The side-job parser of the meta-webhook queue (contract QUEUES.metaWebhook, jobId meta-<eventId>). */
+export function parseMetaWebhookJob(data: unknown): MetaWebhookJob {
+  const d = (data ?? {}) as Record<string, unknown>;
+  if (!isUuid(d.accountId) || !isUuid(d.eventId)) throw new Error('invalid_job_data: meta');
+  return { accountId: d.accountId, eventId: d.eventId };
+}
+
+/**
+ * Processors of the four wave-2 consumers. Each validates the job data (uuids only) before its handler
+ * runs and returns ids/counts/status only - never message text, phone numbers or tokens.
+ */
+export type ExportImportAnswer = ExportImportResult;
+export type LibraryParseAnswer = LibraryParseResult;
+export type MetaWebhookAnswer = Awaited<ReturnType<typeof handleMetaWebhook>>;
+export type PromiseDueAnswer = PromiseDueResult;
+
+export async function processExportImportJob(
+  job: ProcessJob<unknown>, deps: ExportImportDeps,
+): Promise<ExportImportAnswer> {
+  const d = (job.data ?? {}) as Record<string, unknown>;
+  if (!isUuid(d.accountId) || !isUuid(d.exportId)) throw new Error('invalid_job_data: export');
+  return handleExportImport({ accountId: d.accountId, exportId: d.exportId }, deps);
+}
+
+export async function processLibraryParseJob(
+  job: ProcessJob<unknown>, deps: LibraryParseDeps,
+): Promise<LibraryParseAnswer> {
+  const d = (job.data ?? {}) as Record<string, unknown>;
+  if (!isUuid(d.accountId) || !isUuid(d.docId)) throw new Error('invalid_job_data: library');
+  return handleLibraryParse({ accountId: d.accountId, docId: d.docId }, deps);
+}
+
+export async function processMetaWebhookJob(
+  job: ProcessJob<unknown>, deps: MetaWebhookDeps,
+): Promise<MetaWebhookAnswer> {
+  return handleMetaWebhook(parseMetaWebhookJob(job.data), deps);
+}
+
+/**
+ * Promise-due: mark the reminder, then hand the returned notify side job to the producer (the mark
+ * is committed by the handler's transaction before this point, plan 8.2 step 7). Without a producer
+ * the job still succeeds: the mark is idempotent and the next delivery produces the notify again.
+ */
+export async function processPromiseDueJob(
+  job: ProcessJob<unknown>, deps: PromiseDueDeps & { notify?: QueueLike },
+): Promise<PromiseDueAnswer> {
+  const result = await handlePromiseDue(parsePromiseJob(job.data), { pool: deps.pool, ...(deps.now ? { now: deps.now } : {}) });
+  if (result.job && deps.notify) await deps.notify.add(result.job.queue, result.job.data, { ...JOB_DEFAULTS, jobId: result.job.jobId });
+  return result;
+}
+
+/**
+ * The four wave-2 BullMQ consumers (export-import, library-parse, meta-webhook, promise-due) on top of
+ * the shared options: same connection, concurrency and job defaults as draft/notify, same close().
+ * Same construction as startConsumers: no ctor -> bullmq's Worker, unless startConsumers' own fake
+ * factory is what tests spy on (then that factory builds these too). Needs the wave-2 deps.
+ */
+export function startSideJobWorkers(deps: ConsumerDeps, ctor?: WorkerCtor): Worker[] {
+  if (!deps.exportImport || !deps.libraryParse || !deps.metaWebhook || !deps.promiseDue) return [];
+  const Ctor = ctor ?? deps.workerFactory ?? makeBullWorker;
+  const opts: WorkerOptions = {
+    connection: deps.connection,
+    concurrency: deps.concurrency ?? 4,
+    ...deps.workerOptions,
+  };
+  // Same job defaults as the draft/notify consumers: 5 attempts, exponential backoff from 2 s.
+  const defaults = { attempts: JOB_DEFAULTS.attempts, backoff: { ...JOB_DEFAULTS.backoff } };
+  const exportImport = deps.exportImport;
+  const libraryParse = deps.libraryParse;
+  const metaWebhook = deps.metaWebhook;
+  const promiseDue = deps.promiseDue;
+  // Each handler gets its own deps + the shared app_user pool; ids and counts only, nothing logged.
+  return [
+    Ctor(QUEUES.exportImport, job => processExportImportJob(job, { pool: deps.pool, ...exportImport }),
+      { ...opts, ...defaults }),
+    Ctor(QUEUES.libraryParse, job => processLibraryParseJob(job, {
+      pool: deps.pool, internalToken: deps.internalToken, ...libraryParse,
+    }), { ...opts, ...defaults }),
+    Ctor(QUEUES.metaWebhook, job => processMetaWebhookJob(job, { pool: deps.pool, ...metaWebhook }),
+      { ...opts, ...defaults }),
+    Ctor(QUEUES.promiseDue, job => processPromiseDueJob(job, {
+      pool: deps.pool, ...promiseDue, ...(deps.notify ? { notify: deps.notify } : {}),
+    }), { ...opts, ...defaults }),
+  ];
+}
+
+/**
+ * The BullMQ consumers: draft (brain over HTTP) and notify (push), plus - once main.ts (or a test)
+ * passes their deps - the wave-2 side jobs export-import, library-parse, meta-webhook and promise-due.
+ * All share the same options and job defaults (5 attempts, exponential backoff from 2 s, from
+ * JOB_DEFAULTS) and the same close contract.
  */
 export function startConsumers(deps: ConsumerDeps): Worker[] {
   const opts: WorkerOptions = {
@@ -206,11 +341,16 @@ export function startConsumers(deps: ConsumerDeps): Worker[] {
   };
   // Job defaults (attempts, exponential backoff) go to the worker, so jobs created later still get them.
   const defaults = { attempts: JOB_DEFAULTS.attempts, backoff: { ...JOB_DEFAULTS.backoff } };
-  const draft = new Worker(QUEUES.draft, job => processDraftJob(job, {
+  // Tests inject a fake constructor: same queue names and options, no Redis connection.
+  const Ctor: WorkerCtor = deps.workerFactory ?? makeBullWorker;
+  const draft = Ctor(QUEUES.draft, job => processDraftJob(job, {
     brainUrl: deps.brainUrl, internalToken: deps.internalToken, ...(deps.fetch ? { fetch: deps.fetch } : {}),
   }), { ...opts, ...defaults });
-  const notify = new Worker(QUEUES.notify, job => processNotifyJob(job, { pool: deps.pool, send: deps.send }),
+  const notify = Ctor(QUEUES.notify, job => processNotifyJob(job, { pool: deps.pool, send: deps.send }),
     { ...opts, ...defaults });
   // Nothing from a job is logged: BullMQ's own events carry job ids and error messages only.
-  return [draft, notify];
+  const workers: Worker[] = [draft, notify];
+  // Wave-2 side jobs: main.ts fills the missing pieces (S3 store, vault, doc parser URL) from the
+  // environment; without those deps only draft and notify start.
+  return [...workers, ...startSideJobWorkers(deps, Ctor)];
 }
