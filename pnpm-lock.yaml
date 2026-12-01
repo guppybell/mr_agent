@@ -54,6 +54,9 @@ importers:
       '@mr-agent/db':
         specifier: workspace:*
         version: link:../../packages/db
+      '@mr-agent/meta-adapter':
+        specifier: workspace:*
+        version: link:../../packages/meta-adapter
       '@mr-agent/shared':
         specifier: workspace:*
         version: link:../../packages/shared
@@ -261,6 +264,9 @@ importers:
       '@mr-agent/db':
         specifier: workspace:*
         version: link:../../packages/db
+      '@mr-agent/library':
+        specifier: workspace:*
+        version: link:../../packages/library
       '@mr-agent/shared':
         specifier: workspace:*
         version: link:../../packages/shared
