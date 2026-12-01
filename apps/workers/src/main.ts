@@ -91,15 +91,35 @@ export function pushConfig(env: Pick<WorkerEnv, 'VAPID_PUBLIC_KEY' | 'VAPID_PRIV
 }
 
 /**
+ * web-push as a default import. v4 is a native ES module with named exports and no default, so the default
+ * import above does not exist there (Node refuses the module); it is only used as the type. The object is
+ * loaded dynamically and its named functions stand in for the missing default.
+ */
+interface WebPush {
+  setVapidDetails(subject: string, publicKey: string, privateKey: string): void;
+  sendNotification(pushSubscription: unknown, payload?: string | Buffer | null, options?: Record<string, unknown>): Promise<unknown>;
+}
+
+async function loadWebPush(): Promise<WebPush> {
+  const mod = (await import('web-push')) as unknown as { default?: WebPush } & WebPush;
+  return mod.default ?? mod;
+}
+
+/**
  * web-push sender. The payload is the notify job's { kind, refId } only; TTL 30 min and Urgency high
  * for a client reply waiting (r14). 404/410 means the endpoint is gone -> 'gone' (device deleted).
  */
 export function webPushSender(cfg: PushConfig): PushSender {
-  webpush.setVapidDetails(cfg.subject, cfg.publicKey, cfg.privateKey);
+  let ready: Promise<WebPush> | null = null;
+  const api = (): Promise<WebPush> => (ready ??= loadWebPush().then((wp) => {
+    wp.setVapidDetails(cfg.subject, cfg.publicKey, cfg.privateKey);
+    return wp;
+  }));
   return async (device: PushDevice, payload: { kind: string; refId: string }) => {
     if (!device.p256dh || !device.auth) return { error: 'missing_keys' };
     try {
-      await webpush.sendNotification(
+      const wp = await api();
+      await wp.sendNotification(
         { endpoint: device.endpoint, keys: { p256dh: device.p256dh, auth: device.auth } },
         JSON.stringify(payload),
         { TTL: 30 * 60, urgency: 'high' },
@@ -157,9 +177,9 @@ export function docParserUrl(env: Partial<Wave2Env>): string {
  * The three producers the claim loop enqueues to (draft and notify, plus media download for the session
  * host), built once over one Redis URL. Each producer fails fast instead of buffering while Redis is down.
  * The typed producers only take validated job data, so they are wrapped here: the claim loop's side jobs
- * already carry the contract shape and their deterministic id.
+ * already carry the contract shape and their deterministic id. Exported for the entry point at the end.
  */
-function claimProducers(rig: WorkerProducers, redisUrl: string): Producers {
+export function createQueueProducer(rig: WorkerProducers, redisUrl: string): Producers {
   const connection: ConnectionOptions = { url: redisUrl };
   const byQueue = new Map<string, QueueLike>();
   const { draft, notify } = createProducers({ ...rig, connection });
@@ -250,7 +270,7 @@ export async function startWorkers(
     // One extra connection than the workers need, so they never wait on the pool.
     max: 8,
   });
-  const producers = claimProducers(rig, env.REDIS_URL);
+  const producers = createQueueProducer(rig, env.REDIS_URL);
   const cfg = pushConfig(env);
   const send: PushSender = cfg
     ? webPushSender(cfg)
@@ -284,7 +304,7 @@ export async function startWorkers(
 }
 
 /* istanbul ignore next -- process wiring, exercised by hand, not by the unit tests */
-async function main(): Promise<void> {
+async function startProcess(): Promise<void> {
   const env = readEnv();
   const pool: Pool = new pg.Pool({ connectionString: env.APP_DATABASE_URL });
   const cfg = pushConfig(env);
@@ -309,7 +329,7 @@ async function main(): Promise<void> {
 const isEntry = process.argv[1] !== undefined
   && pathToFileURL(resolve(process.argv[1])).href === import.meta.url;
 if (isEntry) {
-  main().catch((err: Error) => {
+  startProcess().catch((err: Error) => {
     process.stderr.write(`workers: failed to start: ${err.message}\n`);
     process.exit(1);
   });
