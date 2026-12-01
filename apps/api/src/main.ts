@@ -18,6 +18,7 @@ import { jwtKey } from './auth/tokens';
 import { SqlDraftStore } from './drafts';
 import { BullQueue, HttpInternal, S3Blobs } from './adapters';
 import type { ApiDeps } from './deps';
+import { originProblems } from './app';
 
 const ACCESS_TTL_SEC = 15 * 60;
 const REFRESH_TTL_DAYS = 30;
@@ -122,8 +123,11 @@ export async function createSocket(httpServer: HttpServer, runtime: Runtime, env
 /** Runs the API until SIGINT/SIGTERM. Returns close() so a test could drive it by hand. */
 export async function main(): Promise<() => Promise<void>> {
   const env = loadConfig();
+  // WEB_ORIGINS drives both CORS setups; bad entries stop the start like any other bad variable.
+  const originErrors = originProblems(env.WEB_ORIGINS);
+  if (originErrors.length) throw new Error(`invalid configuration: ${originErrors.join('; ')}`);
   const runtime = await createRuntime(env);
-  const app = await buildApp(runtime.deps, { logger: true });
+  const app = await buildApp(runtime.deps, { logger: true, webOrigins: env.WEB_ORIGINS });
   let socket: Awaited<ReturnType<typeof createSocket>> | null = null;
   let closing = false;
   const close = async () => {
