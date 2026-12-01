@@ -5,33 +5,163 @@ import type { PoolClient } from 'pg';
 import type { DraftResult, GateResult } from '@mr-agent/shared';
 import type { DraftContext, FactRow, HistoryMessage, Lang } from './types';
 
-/** Facts retrieval seam. The default reads S4's listing_facts table when it exists. */
+/**
+ * The parts of @mr-agent/library's hybrid search (packages/library/src/store.ts) the brain uses.
+ * Structural, so the brain does not depend on the package being linked: see librarySearch().
+ */
+export interface LibrarySearch {
+  /** The fused vector + full-text query, run on a client that is already inside withTenant. */
+  hybrid(db: PoolClient, limit: number, filters: { sql: string; params: unknown[] }, vector: string, tsQuery: string): Promise<LibraryHit[]>;
+  /** 'YYYY-MM-DD' of today in Dubai (UTC+4), what searchFacts uses to exclude expired rows. */
+  todayDubai(): string;
+  /** pgvector text form: "[1,2,3]". */
+  toVectorLiteral(v: readonly number[]): string;
+  /** Safe tsquery text for a free-text query ('' when it has no word). */
+  tsQuery(query: string): string;
+}
+
+/** One fused listing_facts row as the library returns it (SearchHit in @mr-agent/library). */
+export interface LibraryHit {
+  id: string;
+  text: string;
+  asOf: string;
+  validUntil: string | null;
+  score: number;
+  vectorRank: number | null;
+  textRank: number | null;
+}
+
+const LIBRARY = '@mr-agent/library';
+
+/**
+ * Loads @mr-agent/library when it is installed (it owns listing_facts, migration 400). The import is
+ * a variable so a copy without the package still runs: the facts seam then stays newest-first, the
+ * behaviour before hybrid search was wired in. Missing or incomplete -> null (same fallback).
+ */
+export async function librarySearch(): Promise<LibrarySearch | null> {
+  try {
+    const mod = await import(LIBRARY) as Record<string, unknown>;
+    const need = ['hybrid', 'todayDubai', 'toVectorLiteral', 'tsQuery'] as const;
+    if (need.some(k => typeof mod[k] !== 'function')) return null;
+    return mod as unknown as LibrarySearch;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Truth for "is the hybrid search configured": an embedder was given and the library is present.
+ * Async because the library is loaded on demand; callers pass the result to loadDraftContext.
+ */
+export async function hybridSearchAvailable(embedder: Embedder | null | undefined): Promise<boolean> {
+  return Boolean(embedder) && (await librarySearch()) !== null;
+}
+
+/** Embeddings interface (same shape as @mr-agent/library's): the fake one is used in tests. */
+export interface Embedder {
+  readonly model: string;
+  readonly dimensions: 1024;
+  embed(texts: string[], kind: 'query' | 'passage'): Promise<number[][]>;
+}
+
+/**
+ * Facts retrieval seam. `query` is the client's latest message text. The default reads S4's
+ * listing_facts table when it exists, newest `as_of` first (no search).
+ */
 export type FactSource = (db: PoolClient, query: string, limit: number) => Promise<FactRow[]>;
 /** Group facts seam (S1 owns the groups table). */
 export type GroupInfoSource = (db: PoolClient, chatId: string) => Promise<{ memberCount: number; largeGroupConfirmed: boolean } | null>;
 
-// The listing_facts table is owned by S4 (migration 400); the brain tolerates it being absent
-// (to_regclass, not an error). Real columns: id, kind ('chunk' | 'fact'), text (the searchable passage),
-// as_of (date), valid_until (date, null = no stated expiry), privacy_level ('normal' | 'internal').
+/** Duck-typed Postgres connectivity: a Pool (@mr-agent/db withTenant) or an open PoolClient. */
+type Queryable = { query(sql: string, params?: unknown[]): Promise<{ rows: Record<string, unknown>[] }> };
+
+/** listing_facts columns read by both sources (S4 migration 400). */
+const FACT_COLUMNS = 'id, text, as_of, valid_until, privacy_level';
+
+/** One listing_facts row -> FactRow; the values come back as strings from query(), so dates are parsed. */
+function toFactRow(row: Record<string, unknown>): FactRow {
+  return {
+    id: String(row.id),
+    text: String(row.text),
+    asOf: row.as_of ? new Date(String(row.as_of)) : null,
+    validUntil: row.valid_until ? new Date(String(row.valid_until)) : null,
+    // S4's private tier is privacy_level 'internal' (migration 400); FactRow keeps its 'public' | 'private'.
+    privacy: row.privacy_level === 'internal' ? 'private' as const : 'public' as const,
+  };
+}
+
+/** The listing_facts table is owned by S4 (migration 400); the brain tolerates it being absent. */
+async function listingFactsExists(db: Queryable): Promise<boolean> {
+  const exists = await db.query("SELECT to_regclass('public.listing_facts')::text AS t");
+  return Boolean(exists.rows[0]?.t);
+}
+
+// Newest-first read with no search: used when no embedding model is configured (and by tests that
+// only care about the read). Both sources keep the same as_of/valid_until columns and privacy tier.
 export const listingFactsSource: FactSource = async (db, _query, limit) => {
-  const exists = await db.query<{ t: string | null }>("SELECT to_regclass('public.listing_facts')::text AS t");
-  if (!exists.rows[0]?.t) return [];
+  if (!(await listingFactsExists(db))) return [];
   // Newest first by as_of, so a listing's current price beats an older one.
   const r = await db.query(
-    `SELECT id::text AS id, text, as_of, valid_until, privacy_level
+    `SELECT ${FACT_COLUMNS}
        FROM listing_facts
       ORDER BY as_of DESC
       LIMIT $1`,
     [limit]);
-  return r.rows.map(row => ({
-    id: row.id,
-    text: row.text,
-    asOf: row.as_of ? new Date(row.as_of) : null,
-    validUntil: row.valid_until ? new Date(row.valid_until) : null,
-    // S4's private tier is privacy_level 'internal' (migration 400); FactRow keeps its 'public' | 'private'.
-    privacy: row.privacy_level === 'internal' ? 'private' as const : 'public' as const,
-  }));
+  return r.rows.map(toFactRow);
 };
+
+/**
+ * Same WHERE fragment as @mr-agent/library's search filters (store.ts): expired rows are excluded
+ * unless includeExpired, and the private tier ('internal') unless includeInternal. The params start
+ * at $2 because $1 is reserved for the vector / tsquery operand of hybrid().
+ */
+function searchFilters(today: string, includeInternal: boolean): { sql: string; params: unknown[] } {
+  const where: string[] = [];
+  const params: unknown[] = [];
+  params.push(today);
+  where.push(`(f.valid_until IS NULL OR f.valid_until >= $${params.length + 1}::date)`);
+  if (!includeInternal) where.push("f.privacy_level <> 'internal'");
+  return { sql: `WHERE ${where.join(' AND ')}`, params };
+}
+
+/**
+ * A FactSource that reads facts through @mr-agent/library's hybrid search (pgvector cosine list +
+ * full-text list fused by reciprocal rank fusion, k = 60) with the client's text as the query. The
+ * brain is already inside withTenant, so hybrid() runs on this client (RLS applies). Expired rows
+ * never come back (valid_until >= today in Dubai); internal rows stay per `includeInternal`, since
+ * the facts-or-silence check marks private facts and the gate decides what a group may use.
+ * Without the library installed it is the plain newest-first read (search not configured).
+ */
+export function searchFactSource(embedder: Embedder, opts: { includeInternal?: boolean } = {}): FactSource {
+  const includeInternal = opts.includeInternal ?? true;
+  return async (db, query, limit) => {
+    const lib = await librarySearch();
+    const q = typeof query === 'string' ? query.trim() : '';
+    if (!lib || q === '' || limit <= 0) return (await listingFactsSource)(db, query, limit);
+    if (!(await listingFactsExists(db))) return [];
+    const [vector] = await embedder.embed([q], 'query');
+    if (!vector) return [];
+    const filters = searchFilters(lib.todayDubai(), includeInternal);
+    const hits = await lib.hybrid(db, Math.max(1, Math.floor(limit)), filters, lib.toVectorLiteral(vector), lib.tsQuery(q));
+    return hits.map(hit => ({
+      id: hit.id,
+      text: hit.text,
+      asOf: hit.asOf ? new Date(`${hit.asOf}T00:00:00Z`) : null,
+      validUntil: hit.validUntil ? new Date(`${hit.validUntil}T00:00:00Z`) : null,
+      // The same rows are read newest-first without search, so the private tier is 'public' as there.
+      privacy: 'public' as const,
+    }));
+  };
+}
+
+/**
+ * The brain store's facts source. With an embedder (and the library installed) facts come from the
+ * hybrid search on the client's text; otherwise the newest-facts query, so behaviour is unchanged
+ * where search is not set up.
+ */
+export function factsSourceFor(embedder: Embedder | null | undefined, opts: { includeInternal?: boolean } = {}): FactSource {
+  return embedder ? searchFactSource(embedder, opts) : listingFactsSource;
+}
 
 // groups is owned by S1: check its columns before querying, and treat a missing column as "not confirmed".
 export const groupsTableSource: GroupInfoSource = async (db, chatId) => {
@@ -52,7 +182,15 @@ export const groupsTableSource: GroupInfoSource = async (db, chatId) => {
   return { memberCount: Number(row.size), largeGroupConfirmed: row.large_confirmed === true };
 };
 
-export interface LoadOptions { facts?: FactSource; groupInfo?: GroupInfoSource; historyLimit?: number; factLimit?: number }
+export interface LoadOptions {
+  facts?: FactSource;
+  groupInfo?: GroupInfoSource;
+  historyLimit?: number;
+  factLimit?: number;
+  /** Embedding model for the hybrid facts search; without it the facts seam stays newest-first. */
+  embedder?: Embedder;
+}
+
 
 interface MessageRow {
   id: string; from_me: boolean; sent_by_us: boolean; sender_jid: string | null; text: string | null; at: Date;
@@ -109,7 +247,9 @@ export async function loadDraftContext(db: PoolClient, chatId: string, triggerMe
   const styleRes = await db.query(
     `SELECT language, text FROM style_samples ORDER BY weight DESC, created_at ASC LIMIT 30`);
 
-  const facts = await (opts.facts ?? listingFactsSource)(db, trigger.text ?? '', opts.factLimit ?? 20);
+  // Facts: the client's latest message is the search query (hybrid search when an embedder is
+  // configured). The facts-or-silence check still filters validity later (checkFacts).
+  const facts = await (opts.facts ?? factsSourceFor(opts.embedder))(db, trigger.text ?? '', opts.factLimit ?? 20);
 
   const humanRes = await db.query(
     `SELECT max(coalesce(wa_ts, created_at)) AS at FROM messages

@@ -15,6 +15,7 @@
     "@anthropic-ai/sdk": "^1.14.0",
     "@mr-agent/core": "workspace:*",
     "@mr-agent/db": "workspace:*",
+    "@mr-agent/library": "workspace:*",
     "@mr-agent/shared": "workspace:*"
   }
 }

@@ -346,8 +346,10 @@ const HIT_COLUMNS = 'f.id, f.kind, f.doc_id, f.listing, f.field, f.value_text, f
  * Runs the two ranked lists inside one tenant transaction and fuses them.
  * The vector list takes the query vector as $1, the text list takes the query text as $1; the
  * filter params from filters() are shifted to start at $2 for both.
+ * Exported so a caller already inside withTenant (the brain's FactSource) can search on its own
+ * client: same SQL, same filters, same fusion.
  */
-async function hybrid(db: PoolClient, limit: number, f: { sql: string; params: unknown[] }, vec: string | null, tsq: string): Promise<SearchHit[]> {
+export async function hybrid(db: PoolClient, limit: number, f: { sql: string; params: unknown[] }, vec: string | null, tsq: string): Promise<SearchHit[]> {
   const filterSql = f.sql.replace(/\$(\d+)/g, (_m, n: string) => `$${Number(n) + 1}`);
   const vectorSql = `WITH q AS (SELECT $1::vector AS v)
     SELECT ${HIT_COLUMNS}
