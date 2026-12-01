@@ -14,7 +14,7 @@
 // Clock, timers and sleeps are injectable. Ids only in logs; message text is never logged.
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { withTenant } from '@mr-agent/db';
+import { recoverStuckSends, withTenant } from '@mr-agent/db';
 import type { Pool, PoolClient } from 'pg';
 import type { NormalizedMessage } from '@mr-agent/core';
 import type { DataKeys } from '@mr-agent/wa-engine';
@@ -258,6 +258,11 @@ export class SessionHost {
   /** Takes the lease, then connects; false when another host owns the session (nothing connects). */
   async start(): Promise<boolean> {
     if (!(await this.lease.acquire())) return false;
+    // Plan 4.10 / BACKEND-REMAINING 1.12: a crashed host leaves rows 'sending' with no claimer, and the
+    // sender only ever claims 'pending'. With the lease held no other host can be mid-send, so the rows
+    // claimed by an older process go back to 'pending' (attempts kept) before the sender claims anything.
+    await this.#tenant(db => recoverStuckSends(db, this.o.sessionId, undefined, new Date(this.#now())))
+      .catch(() => {});
     await this.#connect();
     return true;
   }
