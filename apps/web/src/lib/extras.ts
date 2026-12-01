@@ -37,20 +37,28 @@ export interface Settings {
 /** Response of GET /v1/health. */
 export interface Health { ok: boolean; time: string; version?: string }
 
-/** One row of GET /v1/autopilot/activity. status 'held' rows are questions waiting for the agent. */
-export type AutopilotEntry = MessageView & { draftId: string };
+/**
+ * Response of GET /v1/autopilot/activity rows (shared api.ts: Page<MessageView & { draftId }>).
+ * The real API sends `draftId: null` for a held question without a draft link; shared api.ts
+ * promises a non-null string, so the web type accepts both (mismatch noted in test/real-api.test.ts).
+ */
+export type AutopilotEntry = MessageView & { draftId: string | null };
 
 /** Body of POST /v1/push/subscribe (the browser's PushSubscription JSON). */
 export interface PushSubscribeBody { endpoint: string; keys: { p256dh: string; auth: string }; expirationTime?: number | null }
 
-/** Routes the screens need that ROUTES lacks. Same "METHOD /path" format as ROUTES. */
+/** Routes the screens need that ROUTES lacks. Same "METHOD /path" format as ROUTES.
+ *  Contract requests: the real apps/api serves none of these yet (they exist on apps/web/mock), so a
+ *  screen that calls one against the real API gets the API's own error. They stay declared so the
+ *  route names (and the mock) keep working until the master moves them into @mr-agent/shared. */
 export const EXTRA_ROUTES = {
   settings: 'GET /v1/settings',
   settingsUpdate: 'PATCH /v1/settings',
   cancelQueued: 'POST /v1/messages/:id/cancel',   // cancel a queued send before sendAt
 } as const;
 
-/** Error codes the screens react to. */
+/** Error codes the screens react to. The client (lib/api.ts) normalizes the real API's spellings
+ *  (large_group_confirmation_required, too_old) onto these constants. */
 export const ERROR_CODES = {
   unauthorized: 'unauthorized',
   largeGroup: 'large_group_confirm_required',     // PATCH chat to autopilot on a group over LARGE_GROUP members
