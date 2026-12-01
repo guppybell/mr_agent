@@ -247,8 +247,11 @@ export class EmbeddedSignupRunner {
     try {
       ({ accessToken } = await this.opts.graph.exchangeCode(p.code));
     } catch (e) {
-      throw fail('exchange', e);
+      throw fail('exchange', e); // the code stays: Meta answered nothing, so the retry may still exchange it
     }
+    // Meta answered: the code is spent now. Drop it before anything else can fail, so a stored progress
+    // never keeps the short-lived code after it was exchanged (it is never retried at Meta either).
+    p.code = null;
     if (!accessToken) throw new SignupContractError('exchange', 'no_token');
     try {
       await this.opts.saveToken({ accountId: p.accountId, wabaId }, accessToken);

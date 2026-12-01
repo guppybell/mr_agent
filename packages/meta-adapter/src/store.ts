@@ -52,6 +52,23 @@ export async function storeChange(pool: Pool, owner: NumberOwner, change: Webhoo
 
 export interface StoredEvent { id: string; change: WebhookChange; processedAt: Date | null; attempts: number }
 
+/**
+ * Claims one pending event for processing: the atomic UPDATE is the lock, so of two processors that
+ * call it at once exactly one gets the row (processed_at is set inside the statement, after which no
+ * claim matches). Null when the event does not exist for this tenant or another processor has it.
+ */
+export async function claimEvent(pool: Pool, accountId: string, id: string): Promise<StoredEvent | null> {
+  return withTenant(pool, accountId, async db => {
+    const r = await db.query<{ id: string; payload: WebhookChange; processed_at: Date | null; attempts: number }>(
+      `UPDATE cloud_webhook_events SET processed_at = now()
+       WHERE id = $1 AND processed_at IS NULL
+       RETURNING id, payload, processed_at, attempts`, [id]);
+    const x = r.rows[0];
+    if (!x) return null;
+    return { id: String(x.id), change: x.payload, processedAt: x.processed_at, attempts: x.attempts };
+  });
+}
+
 export async function loadEvent(pool: Pool, accountId: string, id: string): Promise<StoredEvent | null> {
   return withTenant(pool, accountId, async db => {
     const r = await db.query<{ id: string; payload: WebhookChange; processed_at: Date | null; attempts: number }>(
@@ -74,10 +91,13 @@ export async function markProcessed(pool: Pool, accountId: string, id: string): 
     'UPDATE cloud_webhook_events SET processed_at = now(), attempts = attempts + 1, last_error = NULL WHERE id = $1', [id]));
 }
 
-/** errorCode: a class name or Meta code only, never message content. */
+/**
+ * errorCode: a class name or Meta code only, never message content. Also releases the claim (processed_at
+ * back to NULL), so the event stays pending for the database retry instead of looking done.
+ */
 export async function markFailed(pool: Pool, accountId: string, id: string, errorCode: string): Promise<void> {
   await withTenant(pool, accountId, db => db.query(
-    'UPDATE cloud_webhook_events SET attempts = attempts + 1, last_error = $2 WHERE id = $1', [id, errorCode.slice(0, 120)]));
+    'UPDATE cloud_webhook_events SET processed_at = NULL, attempts = attempts + 1, last_error = $2 WHERE id = $1', [id, errorCode.slice(0, 120)]));
 }
 
 // ---------------------------------------------------------------- numbers and the switch

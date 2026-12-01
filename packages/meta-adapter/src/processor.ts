@@ -3,7 +3,7 @@
 // database (pendingEventIds in store.ts), never by asking Meta again.
 import type { Pool } from 'pg';
 import { mapChange } from './map';
-import { loadEvent, markFailed, markProcessed } from './store';
+import { claimEvent, markFailed, markProcessed } from './store';
 import type { CloudEvent, WebhookChange } from './types';
 
 /** The pipeline step for one change: the raw change plus its mapped events. */
@@ -27,18 +27,20 @@ function errorName(err: unknown): string {
 }
 
 /**
- * Loads the event (inside withTenant, so another tenant's id is simply not found), skips it when it was
- * processed already, awaits the handler with the change and its mapped events, then marks it processed.
- * On a handler error the event is marked failed (class name only) and the error is rethrown.
+ * Claims the event (inside withTenant, so another tenant's id is simply not found) and skips it when it
+ * was processed already or another processor claimed it first: the claim is one atomic UPDATE ... WHERE
+ * processed_at IS NULL, so two concurrent processors never both handle the same event. Awaits the handler
+ * with the change and its mapped events, then marks it processed. On a handler error the event is marked
+ * failed (class name only, which also releases the claim so the retry sees it) and the error is rethrown.
  */
 export async function processEvent(pool: Pool, accountId: string, eventId: string, handler: EventHandler): Promise<ProcessResult> {
-  const event = await loadEvent(pool, accountId, String(eventId));
+  const event = await claimEvent(pool, accountId, String(eventId));
   if (!event) return { ran: false };
-  if (event.processedAt !== null) return { ran: false };
   try {
     await handler(event.change, mapChange(event.change));
   } catch (err) {
-    // A failed mark leaves the event pending, so the database retry still sees it; it must not hide the error.
+    // markFailed clears processed_at, so a failed mark leaves the event pending and the database retry
+    // still sees it; it must not hide the error.
     await markFailed(pool, accountId, event.id, errorName(err)).catch(() => undefined);
     throw err;
   }
